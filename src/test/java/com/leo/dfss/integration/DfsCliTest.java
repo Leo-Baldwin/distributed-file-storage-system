@@ -28,14 +28,14 @@ class DfsCliTest {
             Path input = Files.write(tempDir.resolve("notes.bin"), bytes);
 
             String out = captureStdout(() -> assertEquals(0,
-                    Dfs.run("put", "--coordinator", coordinator, "--chunk-size-kib", "64", input.toString())));
+                    Dfs.run("put", "--coordinator", coordinator, "--no-encryption", "--chunk-size-kib", "64", input.toString())));
             // The in-process servers also log to stdout here, so find the "FILE_ID  NAME" result line
             var m = java.util.regex.Pattern.compile("(?m)^([0-9a-f-]{36})  notes\\.bin$").matcher(out);
             assertTrue(m.find(), "expected a 'FILE_ID  notes.bin' line, stdout was: " + out);
             String fileId = m.group(1);
 
             Path outDir = tempDir.resolve("restored");
-            assertEquals(0, Dfs.run("get", "--coordinator", coordinator, "-o", outDir.toString(), fileId));
+            assertEquals(0, Dfs.run("get", "--coordinator", coordinator, "--no-encryption", "-o", outDir.toString(), fileId));
             assertArrayEquals(bytes, Files.readAllBytes(outDir.resolve("notes.bin")));
         }
     }
@@ -45,12 +45,46 @@ class DfsCliTest {
         try (TestCluster cluster = TestCluster.start(tempDir.resolve("cluster"), 2)) {
             String coordinator = "localhost:" + cluster.coordinator.getPort();
             Path input = Files.write(tempDir.resolve("s.bin"), new byte[]{1, 2, 3});
-            assertEquals(0, Dfs.run("put", "--coordinator", coordinator, "--copies", "2", input.toString()));
+            assertEquals(0, Dfs.run("put", "--coordinator", coordinator, "--no-encryption", "--copies", "2", input.toString()));
             cluster.coordinator.runRepairCycle();
 
             String out = captureStdout(() -> assertEquals(0, Dfs.run("status", "--coordinator", coordinator)));
             assertTrue(out.contains("test-domain-1") && out.contains("test-domain-2"), out);
             assertTrue(out.contains("1 total, 1 healthy, 0 under-replicated, 0 unavailable"), out);
+        }
+    }
+
+    @Test
+    void encryptedPutAndGet_withAKeyFile() throws Exception {
+        try (TestCluster cluster = TestCluster.start(tempDir.resolve("cluster"), 2)) {
+            String coordinator = "localhost:" + cluster.coordinator.getPort();
+            Path keyFile = tempDir.resolve("keys/key");
+            Path passFile = Files.writeString(tempDir.resolve("pass"), "a good long passphrase\n");
+
+            String recovery = captureStdout(() -> assertEquals(0,
+                    Dfs.run("init", "--key-file", keyFile.toString(), "--passphrase-file", passFile.toString())));
+            assertTrue(recovery.strip().matches("([A-Z2-7]{5}-)+[A-Z2-7]{1,5}"), "recovery key printed: " + recovery);
+
+            byte[] bytes = new byte[200_000];
+            new Random(2).nextBytes(bytes);
+            Path input = Files.write(tempDir.resolve("private.bin"), bytes);
+            String out = captureStdout(() -> assertEquals(0, Dfs.run("put", "--coordinator", coordinator,
+                    "--key-file", keyFile.toString(), "--passphrase-file", passFile.toString(), input.toString())));
+            var m = java.util.regex.Pattern.compile("(?m)^([0-9a-f-]{36})  private\\.bin$").matcher(out);
+            assertTrue(m.find(), out);
+
+            Path outDir = tempDir.resolve("restored");
+            assertEquals(0, Dfs.run("get", "--coordinator", coordinator, "--key-file", keyFile.toString(),
+                    "--passphrase-file", passFile.toString(), "-o", outDir.toString(), m.group(1)));
+            assertArrayEquals(bytes, Files.readAllBytes(outDir.resolve("private.bin")));
+
+            Path wrongPass = Files.writeString(tempDir.resolve("wrong"), "not the passphrase\n");
+            assertNotEquals(0, Dfs.run("get", "--coordinator", coordinator, "--key-file", keyFile.toString(),
+                    "--passphrase-file", wrongPass.toString(), "-o", tempDir.resolve("x").toString(), m.group(1)));
+            assertNotEquals(0, Dfs.run("put", "--coordinator", coordinator, "--key-file",
+                    tempDir.resolve("missing").toString(), input.toString()), "no key file and no --no-encryption");
+            assertNotEquals(0, Dfs.run("init", "--key-file", keyFile.toString(), "--passphrase-file", passFile.toString()),
+                    "init never overwrites an existing key file");
         }
     }
 

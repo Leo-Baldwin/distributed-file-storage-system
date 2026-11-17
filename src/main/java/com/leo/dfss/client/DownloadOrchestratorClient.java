@@ -89,11 +89,25 @@ public class DownloadOrchestratorClient {
             }
         }
 
-        System.err.println("Downloading " + info.filename() + " (" + info.totalSizeBytes() + " bytes, "
+        com.leo.dfss.crypto.ChunkCipher cipher = null;
+        String name = info.filename();
+        if (info.encrypted()) {
+            if (config.keys() == null) {
+                throw new IOException("This file is encrypted; a key is required to download it");
+            }
+            cipher = new com.leo.dfss.crypto.ChunkCipher(config.keys());
+            try {
+                name = cipher.decryptName(info.filename());
+            } catch (com.leo.dfss.crypto.ChunkCipher.DecryptionException e) {
+                throw new IOException("Can't decrypt this file with your key (" + e.getMessage() + ")", e);
+            }
+        }
+
+        System.err.println("Downloading " + name + " (" + info.totalSizeBytes() + " bytes, "
                 + info.totalChunks() + " chunk(s))");
 
         Files.createDirectories(outputDir);
-        Path outputPath = outputDir.resolve(safeFileName(info.filename()));
+        Path outputPath = outputDir.resolve(safeFileName(name));
 
         // Write to a temporary file, then move it into place, so a failed download never leaves a
         // truncated file under the real name
@@ -107,13 +121,14 @@ public class DownloadOrchestratorClient {
                             new com.leo.dfss.common.ReedSolomon(info.dataShards(), info.parityShards());
                     int perChunk = 1 + rs.totalShards();
                     for (int c = 0; c < info.totalChunks(); c++) {
-                        int chunkLen = (int) Math.min(info.chunkSizeBytes(), info.totalSizeBytes() - (long) c * info.chunkSizeBytes());
-                        out.write(decodeChunk(placements.subList(c * perChunk, (c + 1) * perChunk), rs, chunkLen,
-                                info.nodes(), sessions, failed));
+                        int plainLen = (int) Math.min(info.chunkSizeBytes(), info.totalSizeBytes() - (long) c * info.chunkSizeBytes());
+                        int storedLen = plainLen + (cipher == null ? 0 : com.leo.dfss.crypto.ChunkCipher.OVERHEAD);
+                        out.write(decrypt(cipher, decodeChunk(placements.subList(c * perChunk, (c + 1) * perChunk), rs,
+                                storedLen, info.nodes(), sessions, failed)));
                     }
                 } else {
                     for (ChunkPlacements.Placement p : placements) {
-                        out.write(downloadChunk(p, info.nodes(), sessions, failed));
+                        out.write(decrypt(cipher, downloadChunk(p, info.nodes(), sessions, failed)));
                     }
                 }
             }
@@ -130,6 +145,21 @@ public class DownloadOrchestratorClient {
 
         System.err.println("Download complete: " + outputPath.toAbsolutePath());
         return outputPath;
+    }
+
+    /**
+     * Decrypts a downloaded chunk (already verified against its hash). GCM authentication fails
+     * on a wrong key or modified data, so wrong bytes are never written out.
+     */
+    private static byte[] decrypt(com.leo.dfss.crypto.ChunkCipher cipher, byte[] stored) throws IOException {
+        if (cipher == null) {
+            return stored;
+        }
+        try {
+            return cipher.decryptChunk(stored);
+        } catch (com.leo.dfss.crypto.ChunkCipher.DecryptionException e) {
+            throw new IOException("Can't decrypt a chunk (" + e.getMessage() + ")", e);
+        }
     }
 
     /** @return how many stripes have fewer than k shards with a known holder */

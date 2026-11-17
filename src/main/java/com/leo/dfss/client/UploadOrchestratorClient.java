@@ -92,10 +92,15 @@ public class UploadOrchestratorClient {
             throw new RuntimeException("Failed to read file metadata", e);
         }
 
+        // With keys, the Coordinator and nodes only ever see the encrypted name and encrypted chunks
+        com.leo.dfss.crypto.ChunkCipher cipher = config.keys() == null ? null : new com.leo.dfss.crypto.ChunkCipher(config.keys());
+        String storedName = cipher == null ? fileName : cipher.encryptName(fileName);
+
         FilesInitResponse init;
         try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
             init = coordinator.request("FILES_INIT_REQUEST",
-                    new FilesInitRequest(fileName, fileSize, config.chunkSizeBytes(), copies, dataShards, parityShards), null,
+                    new FilesInitRequest(storedName, fileSize, config.chunkSizeBytes(), copies, dataShards, parityShards,
+                            cipher != null), null,
                     "FILES_INIT_RESPONSE", FilesInitResponse.class);
         } catch (IOException e) {
             throw new RuntimeException("Failed to start upload with Coordinator: " + e.getMessage(), e);
@@ -107,7 +112,7 @@ public class UploadOrchestratorClient {
             System.err.println("WARNING: " + init.warning());
         }
 
-        List<String> hashes = init.dataShards() > 0 ? uploadStripes(filePath, init) : uploadChunks(filePath, init);
+        List<String> hashes = init.dataShards() > 0 ? uploadStripes(filePath, init, cipher) : uploadChunks(filePath, init, cipher);
         commit(init.fileId(), hashes);
         return init.fileId();
     }
@@ -118,7 +123,7 @@ public class UploadOrchestratorClient {
      *
      * @return the file's chunk hashes, in order
      */
-    private List<String> uploadChunks(Path filePath, FilesInitResponse init) {
+    private List<String> uploadChunks(Path filePath, FilesInitResponse init, com.leo.dfss.crypto.ChunkCipher cipher) {
         List<NodeEndpoint> targets = init.uploadTargets();
         if (targets == null || targets.isEmpty()) {
             throw new IllegalStateException("Coordinator returned no upload targets");
@@ -142,7 +147,9 @@ public class UploadOrchestratorClient {
                     break; // EOF
                 }
 
-                byte[] chunk = Arrays.copyOf(buffer, bytesRead);
+                byte[] plain = Arrays.copyOf(buffer, bytesRead);
+                // Encrypt first: the stored bytes, and so the hash nodes address them by, are ciphertext
+                byte[] chunk = cipher == null ? plain : cipher.encryptChunk(plain);
                 String hash = ChunkHashes.sha256Hex(chunk);
 
                 List<Future<?>> writes = new ArrayList<>();
@@ -183,7 +190,7 @@ public class UploadOrchestratorClient {
      *
      * @return per chunk: the chunk's hash, then its k + m shard hashes
      */
-    private List<String> uploadStripes(Path filePath, FilesInitResponse init) {
+    private List<String> uploadStripes(Path filePath, FilesInitResponse init, com.leo.dfss.crypto.ChunkCipher cipher) {
         List<NodeEndpoint> targets = init.uploadTargets();
         com.leo.dfss.common.ReedSolomon rs = new com.leo.dfss.common.ReedSolomon(init.dataShards(), init.parityShards());
         if (targets == null || targets.size() != rs.totalShards()) {
@@ -206,7 +213,8 @@ public class UploadOrchestratorClient {
                 if (bytesRead == 0) {
                     break;
                 }
-                byte[] chunk = Arrays.copyOf(buffer, bytesRead);
+                byte[] plain = Arrays.copyOf(buffer, bytesRead);
+                byte[] chunk = cipher == null ? plain : cipher.encryptChunk(plain); // erasure-code the ciphertext
                 byte[][] shards = rs.encode(chunk);
                 hashes.add(ChunkHashes.sha256Hex(chunk));
 

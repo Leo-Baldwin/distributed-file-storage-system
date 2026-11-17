@@ -181,10 +181,10 @@ class ErasureCodingTest {
         String coordinator = "localhost:" + cluster.coordinator.getPort();
         Path input = randomFile("g.bin", 500_000, 7);
 
-        assertEquals(0, Dfs.run("put", "--coordinator", coordinator, "--chunk-size-kib", "256",
+        assertEquals(0, Dfs.run("put", "--coordinator", coordinator, "--no-encryption", "--chunk-size-kib", "256",
                 "--erasure", "2+1", input.toString()));
-        assertNotEquals(0, Dfs.run("put", "--coordinator", coordinator, "--erasure", "nonsense", input.toString()));
-        assertNotEquals(0, Dfs.run("put", "--coordinator", coordinator, "--erasure", "2+1", "--copies", "2",
+        assertNotEquals(0, Dfs.run("put", "--coordinator", coordinator, "--no-encryption", "--erasure", "nonsense", input.toString()));
+        assertNotEquals(0, Dfs.run("put", "--coordinator", coordinator, "--no-encryption", "--erasure", "2+1", "--copies", "2",
                 input.toString()));
         assertEquals(2, cluster.coordinator.health().chunks(), "2 chunks of 256 KiB, each a 2+1 stripe");
     }

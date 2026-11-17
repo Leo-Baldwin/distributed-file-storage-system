@@ -30,6 +30,7 @@ import java.util.concurrent.Callable;
         version = "dfs 1.1-SNAPSHOT",
         description = "Distributed, replicated file storage.",
         subcommands = {
+                Dfs.Init.class,
                 Dfs.Coordinator.class,
                 Dfs.Node.class,
                 Dfs.Put.class,
@@ -167,6 +168,85 @@ public final class Dfs {
         }
     }
 
+    /** Where the key file lives unless --key-file or DFS_KEY_FILE says otherwise. */
+    static Path defaultKeyFile() {
+        return Path.of(System.getProperty("user.home"), ".config", "dfs", "key");
+    }
+
+    /**
+     * Reads a passphrase from, in order: a passphrase file (its first line), DFS_PASSPHRASE, or
+     * the terminal. Files and the environment variable are for scheduled jobs.
+     */
+    static char[] readPassphrase(String prompt, boolean confirm, Path passphraseFile) throws java.io.IOException {
+        if (passphraseFile != null) {
+            String line = java.nio.file.Files.readAllLines(passphraseFile).stream().findFirst().orElse("");
+            return line.strip().toCharArray();
+        }
+        String fromEnv = System.getenv("DFS_PASSPHRASE");
+        if (fromEnv != null && !fromEnv.isEmpty()) {
+            return fromEnv.toCharArray();
+        }
+        java.io.Console console = System.console();
+        if (console == null) {
+            throw new IllegalStateException("No terminal to ask for the passphrase; set DFS_PASSPHRASE");
+        }
+        char[] first = console.readPassword("%s: ", prompt);
+        if (confirm) {
+            char[] again = console.readPassword("Repeat it: ");
+            if (!java.util.Arrays.equals(first, again)) {
+                throw new IllegalArgumentException("The passphrases didn't match");
+            }
+        }
+        return first;
+    }
+
+    @Command(name = "init", mixinStandardHelpOptions = true,
+            description = "Create your encryption key file (or rebuild it from your recovery key).")
+    static final class Init implements Callable<Integer> {
+
+        @Option(names = "--key-file", description = "Where to write it (env DFS_KEY_FILE, default ~/.config/dfs/key).",
+                defaultValue = "${env:DFS_KEY_FILE}")
+        Path keyFile;
+
+        @Option(names = "--passphrase-file", description = "Read the passphrase from this file's first line "
+                + "(env DFS_PASSPHRASE_FILE) instead of DFS_PASSPHRASE or the terminal.",
+                defaultValue = "${env:DFS_PASSPHRASE_FILE}")
+        Path passphraseFile;
+
+        @Option(names = "--recover",
+                description = "Rebuild the key file from your recovery key (read from DFS_RECOVERY_KEY or the terminal).")
+        boolean recover;
+
+        @Override
+        public Integer call() throws Exception {
+            Path file = keyFile != null ? keyFile : defaultKeyFile();
+            com.leo.dfss.crypto.DataKeys keys;
+            if (recover) {
+                String code = System.getenv("DFS_RECOVERY_KEY");
+                if (code == null) {
+                    java.io.Console console = System.console();
+                    if (console == null) throw new IllegalStateException("Set DFS_RECOVERY_KEY or run in a terminal");
+                    code = console.readLine("Recovery key: ");
+                }
+                keys = com.leo.dfss.crypto.KeyFile.fromRecoveryKey(code);
+            } else {
+                keys = com.leo.dfss.crypto.DataKeys.generate();
+            }
+            char[] passphrase = readPassphrase("New passphrase (at least 8 characters)", true, passphraseFile);
+            com.leo.dfss.crypto.KeyFile.create(file, keys, passphrase, com.leo.dfss.crypto.KeyFile.Argon2Settings.DEFAULT);
+            java.util.Arrays.fill(passphrase, ' ');
+
+            System.err.println("Key file written to " + file.toAbsolutePath());
+            if (!recover) {
+                System.err.println();
+                System.err.println("Your RECOVERY KEY is below. Write it down and keep it somewhere safe and offline.");
+                System.err.println("If you lose both your passphrase and this key, your data cannot be recovered by anyone.");
+                System.out.println(com.leo.dfss.crypto.KeyFile.recoveryKey(keys));
+            }
+            return 0;
+        }
+    }
+
     /** Options shared by the client commands. */
     static class ClientOptions {
         @Option(names = "--coordinator", paramLabel = "HOST:PORT",
@@ -179,9 +259,42 @@ public final class Dfs {
                 defaultValue = "${env:DFS_CHUNK_SIZE_KIB:-4096}")
         int chunkSizeKib;
 
+        @Option(names = "--key-file", description = "Encryption key file (env DFS_KEY_FILE, default ~/.config/dfs/key).",
+                defaultValue = "${env:DFS_KEY_FILE}")
+        Path keyFile;
+
+        @Option(names = "--passphrase-file", description = "Read the passphrase from this file's first line "
+                + "(env DFS_PASSPHRASE_FILE) instead of DFS_PASSPHRASE or the terminal.",
+                defaultValue = "${env:DFS_PASSPHRASE_FILE}")
+        Path passphraseFile;
+
+        @Option(names = "--no-encryption",
+                description = "Upload without encryption: storage hosts can read the data. Not recommended.")
+        boolean noEncryption;
+
+        /** Client settings without keys (for commands that never touch file contents). */
         ClientConfig toConfig() {
             CoordinatorAddress c = new CoordinatorAddress(coordinator);
             return new ClientConfig(c.host, c.port, Math.multiplyExact(chunkSizeKib, 1024));
+        }
+
+        /** Client settings with the data keys unlocked, unless --no-encryption. */
+        ClientConfig toConfigWithKeys() throws Exception {
+            ClientConfig config = toConfig();
+            if (noEncryption) {
+                return config;
+            }
+            Path file = keyFile != null ? keyFile : defaultKeyFile();
+            if (!java.nio.file.Files.exists(file)) {
+                throw new IllegalStateException("No key file at " + file + ". Run 'dfs init' first "
+                        + "(or pass --no-encryption to store data unencrypted).");
+            }
+            char[] passphrase = readPassphrase("Passphrase for " + file, false, passphraseFile);
+            try {
+                return config.withKeys(com.leo.dfss.crypto.KeyFile.unlock(file, passphrase));
+            } finally {
+                java.util.Arrays.fill(passphrase, ' ');
+            }
         }
     }
 
@@ -203,8 +316,8 @@ public final class Dfs {
         String erasure;
 
         @Override
-        public Integer call() {
-            UploadOrchestratorClient client = new UploadOrchestratorClient(toConfig());
+        public Integer call() throws Exception {
+            UploadOrchestratorClient client = new UploadOrchestratorClient(toConfigWithKeys());
             int k = 0, m = 0;
             if (erasure != null) {
                 String[] parts = erasure.split("\\+");
@@ -239,7 +352,7 @@ public final class Dfs {
 
         @Override
         public Integer call() throws Exception {
-            new DownloadOrchestratorClient(toConfig()).downloadFile(fileId, outputDir);
+            new DownloadOrchestratorClient(toConfigWithKeys()).downloadFile(fileId, outputDir);
             return 0;
         }
     }

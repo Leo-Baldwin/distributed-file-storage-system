@@ -9,5 +9,6 @@ import java.util.List;
  * data), then each shard with its holders.
  */
 public record FilesGetResponse(String fileId, String filename, long totalSizeBytes, int totalChunks,
-                               int chunkSizeBytes, List<NodeEndpoint> nodes, int dataShards, int parityShards) {
+                               int chunkSizeBytes, List<NodeEndpoint> nodes, int dataShards, int parityShards,
+                               boolean encrypted) {
 }

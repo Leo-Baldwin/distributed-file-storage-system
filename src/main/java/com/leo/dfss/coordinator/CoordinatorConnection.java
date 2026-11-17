@@ -133,16 +133,16 @@ public class CoordinatorConnection extends Thread {
             writer.send(new Message("ERROR", "totalSizeBytes must not be negative."), null);
             return;
         }
-        if (request.chunkSizeBytes() <= 0 || request.chunkSizeBytes() > TcpMessageReader.MAX_BODY_BYTES) {
+        if (request.chunkSizeBytes() <= 0 || request.chunkSizeBytes() > com.leo.dfss.config.ClientConfig.MAX_CHUNK_SIZE_BYTES) {
             writer.send(new Message("ERROR",
-                    "chunkSizeBytes must be between 1 and " + TcpMessageReader.MAX_BODY_BYTES + "."), null);
+                    "chunkSizeBytes must be between 1 and " + com.leo.dfss.config.ClientConfig.MAX_CHUNK_SIZE_BYTES + "."), null);
             return;
         }
 
         CoordinatorServer.UploadPlan plan;
         try {
             plan = coordinator.initFileUpload(filename, request.totalSizeBytes(), request.chunkSizeBytes(),
-                    request.copies(), request.dataShards(), request.parityShards());
+                    request.copies(), request.dataShards(), request.parityShards(), request.encrypted());
         } catch (IllegalStateException e) {
             // e.g. no storage nodes are UP
             writer.send(new Message("ERROR", e.getMessage()), null);
@@ -244,7 +244,7 @@ public class CoordinatorConnection extends Thread {
 
         FileMetadata f = file.get();
         FilesGetResponse response = new FilesGetResponse(f.fileId(), f.fileName(), f.totalSizeBytes(),
-                (int) f.totalChunks(), f.chunkSizeBytes(), nodeList, f.dataShards(), f.parityShards());
+                (int) f.totalChunks(), f.chunkSizeBytes(), nodeList, f.dataShards(), f.parityShards(), f.encrypted());
         writer.send(new Message("FILES_GET_RESPONSE", gson.toJson(response)), ChunkPlacements.encode(placements));
     }
 

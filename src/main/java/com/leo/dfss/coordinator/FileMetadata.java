@@ -10,6 +10,8 @@ package com.leo.dfss.coordinator;
  * @param copies       how many full copies of each chunk the cluster keeps (unused if erasure coded)
  * @param dataShards   erasure coding: data shards per chunk (k); 0 = stored as full copies
  * @param parityShards erasure coding: parity shards per chunk (m)
+ * @param encrypted    chunks and name were encrypted by the client; sizes are plaintext sizes and
+ *                     each stored chunk is {@link com.leo.dfss.crypto.ChunkCipher#OVERHEAD} bytes larger
  */
 public record FileMetadata(String fileId,
                            String fileName,
@@ -19,12 +21,13 @@ public record FileMetadata(String fileId,
                            long createdEpochMs,
                            int copies,
                            int dataShards,
-                           int parityShards) {
+                           int parityShards,
+                           boolean encrypted) {
 
-    /** A file stored with full copies. */
+    /** An unencrypted file stored with full copies. */
     public FileMetadata(String fileId, String fileName, long totalSizeBytes, int chunkSizeBytes, Status status,
                         long createdEpochMs, int copies) {
-        this(fileId, fileName, totalSizeBytes, chunkSizeBytes, status, createdEpochMs, copies, 0, 0);
+        this(fileId, fileName, totalSizeBytes, chunkSizeBytes, status, createdEpochMs, copies, 0, 0, false);
     }
 
     public boolean isErasureCoded() {

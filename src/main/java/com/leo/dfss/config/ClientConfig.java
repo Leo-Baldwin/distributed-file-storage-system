@@ -1,5 +1,7 @@
 package com.leo.dfss.config;
 
+import com.leo.dfss.crypto.ChunkCipher;
+import com.leo.dfss.crypto.DataKeys;
 import com.leo.dfss.transport.TcpMessageReader;
 
 import java.util.Objects;
@@ -10,20 +12,28 @@ import java.util.Objects;
  * @param coordinatorHost Coordinator address
  * @param coordinatorPort Coordinator port
  * @param chunkSizeBytes  size files are split into on upload
+ * @param keys            data keys for client-side encryption; null uploads without encryption
+ *                        (and can only download files that weren't encrypted)
  */
-public record ClientConfig(String coordinatorHost, int coordinatorPort, int chunkSizeBytes) {
+public record ClientConfig(String coordinatorHost, int coordinatorPort, int chunkSizeBytes, DataKeys keys) {
 
     public static final int DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MiB
+
+    /** Largest chunk size: an encrypted chunk must still fit in one message body. */
+    public static final int MAX_CHUNK_SIZE_BYTES = TcpMessageReader.MAX_BODY_BYTES - ChunkCipher.OVERHEAD;
 
     public ClientConfig {
         Objects.requireNonNull(coordinatorHost, "coordinatorHost");
         if (coordinatorPort <= 0 || coordinatorPort > 65_535) {
             throw new IllegalArgumentException("coordinatorPort out of range: " + coordinatorPort);
         }
-        if (chunkSizeBytes <= 0 || chunkSizeBytes > TcpMessageReader.MAX_BODY_BYTES) {
-            throw new IllegalArgumentException(
-                    "chunkSizeBytes must be between 1 and " + TcpMessageReader.MAX_BODY_BYTES);
+        if (chunkSizeBytes <= 0 || chunkSizeBytes > MAX_CHUNK_SIZE_BYTES) {
+            throw new IllegalArgumentException("chunkSizeBytes must be between 1 and " + MAX_CHUNK_SIZE_BYTES);
         }
+    }
+
+    public ClientConfig(String coordinatorHost, int coordinatorPort, int chunkSizeBytes) {
+        this(coordinatorHost, coordinatorPort, chunkSizeBytes, null);
     }
 
     public static ClientConfig defaults() {
@@ -31,10 +41,20 @@ public record ClientConfig(String coordinatorHost, int coordinatorPort, int chun
     }
 
     public static ClientConfig local(int coordinatorPort) {
-        return new ClientConfig("localhost", coordinatorPort, DEFAULT_CHUNK_SIZE_BYTES);
+        return new ClientConfig("localhost", coordinatorPort, DEFAULT_CHUNK_SIZE_BYTES, null);
     }
 
     public ClientConfig withChunkSize(int bytes) {
-        return new ClientConfig(coordinatorHost, coordinatorPort, bytes);
+        return new ClientConfig(coordinatorHost, coordinatorPort, bytes, keys);
+    }
+
+    public ClientConfig withKeys(DataKeys dataKeys) {
+        return new ClientConfig(coordinatorHost, coordinatorPort, chunkSizeBytes, dataKeys);
+    }
+
+    @Override
+    public String toString() {
+        return "ClientConfig[" + coordinatorHost + ":" + coordinatorPort + ", chunk " + chunkSizeBytes
+                + (keys == null ? ", unencrypted]" : ", encrypted]");
     }
 }

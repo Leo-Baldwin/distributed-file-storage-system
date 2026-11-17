@@ -98,6 +98,7 @@ public final class MetadataStore implements AutoCloseable {
         addColumnIfMissing(st, "files", "copies", "INTEGER NOT NULL DEFAULT 3");
         addColumnIfMissing(st, "files", "data_shards", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(st, "files", "parity_shards", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(st, "files", "encrypted", "INTEGER NOT NULL DEFAULT 0");
         st.execute("""
                 CREATE TABLE IF NOT EXISTS file_shards (
                     file_id     TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
@@ -160,8 +161,8 @@ public final class MetadataStore implements AutoCloseable {
     /** Records a new file in the UPLOADING state. */
     public synchronized void insertFile(FileMetadata f) {
         try (PreparedStatement ps = db.prepareStatement(
-                "INSERT INTO files (file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, parity_shards) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
+                "INSERT INTO files (file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, "
+                        + "parity_shards, encrypted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             ps.setString(1, f.fileId());
             ps.setString(2, f.fileName());
             ps.setLong(3, f.totalSizeBytes());
@@ -171,6 +172,7 @@ public final class MetadataStore implements AutoCloseable {
             ps.setInt(7, f.copies());
             ps.setInt(8, f.dataShards());
             ps.setInt(9, f.parityShards());
+            ps.setInt(10, f.encrypted() ? 1 : 0);
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new MetadataException("insertFile", e);
@@ -179,8 +181,8 @@ public final class MetadataStore implements AutoCloseable {
 
     public synchronized Optional<FileMetadata> getFile(String fileId) {
         try (PreparedStatement ps = db.prepareStatement(
-                "SELECT file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, parity_shards "
-                        + "FROM files WHERE file_id = ?")) {
+                "SELECT file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, parity_shards, "
+                        + "encrypted FROM files WHERE file_id = ?")) {
             ps.setString(1, fileId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
@@ -188,7 +190,7 @@ public final class MetadataStore implements AutoCloseable {
                 }
                 return Optional.of(new FileMetadata(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getInt(4),
                         FileMetadata.Status.valueOf(rs.getString(5)), rs.getLong(6), rs.getInt(7),
-                        rs.getInt(8), rs.getInt(9)));
+                        rs.getInt(8), rs.getInt(9), rs.getInt(10) != 0));
             }
         } catch (SQLException e) {
             throw new MetadataException("getFile", e);

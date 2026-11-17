@@ -308,7 +308,12 @@ public class CoordinatorServer {
      * @throws IllegalArgumentException if the file would have too many chunks
      */
     public UploadPlan initFileUpload(String filename, long totalSizeBytes, int chunkSizeBytes, int copies) {
-        return initFileUpload(filename, totalSizeBytes, chunkSizeBytes, copies, 0, 0);
+        return initFileUpload(filename, totalSizeBytes, chunkSizeBytes, copies, 0, 0, false);
+    }
+
+    public UploadPlan initFileUpload(String filename, long totalSizeBytes, int chunkSizeBytes, int copies,
+                                     int dataShards, int parityShards) {
+        return initFileUpload(filename, totalSizeBytes, chunkSizeBytes, copies, dataShards, parityShards, false);
     }
 
     /**
@@ -316,10 +321,13 @@ public class CoordinatorServer {
      * @param parityShards erasure coding: parity shards per chunk (m)
      * @throws IllegalStateException if erasure coding needs more machines than are UP
      */
+    /**
+     * @param encrypted the client encrypts chunks and name (recorded so downloads know to decrypt)
+     */
     public UploadPlan initFileUpload(String filename, long totalSizeBytes, int chunkSizeBytes, int copies,
-                                     int dataShards, int parityShards) {
+                                     int dataShards, int parityShards, boolean encrypted) {
         if (dataShards > 0 || parityShards > 0) {
-            return initErasureCodedUpload(filename, totalSizeBytes, chunkSizeBytes, dataShards, parityShards);
+            return initErasureCodedUpload(filename, totalSizeBytes, chunkSizeBytes, dataShards, parityShards, encrypted);
         }
         if (FileMetadata.totalChunks(totalSizeBytes, chunkSizeBytes) > MAX_CHUNKS_PER_FILE) {
             throw new IllegalArgumentException("File would have more than " + MAX_CHUNKS_PER_FILE
@@ -341,7 +349,7 @@ public class CoordinatorServer {
         }
 
         FileMetadata file = new FileMetadata(UUID.randomUUID().toString(), filename, totalSizeBytes,
-                chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), wanted);
+                chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), wanted, 0, 0, encrypted);
         store.insertFile(file);
 
         System.out.println("Upload started: " + file.fileName() + " (" + file.fileId() + ") -> "
@@ -350,7 +358,7 @@ public class CoordinatorServer {
     }
 
     private UploadPlan initErasureCodedUpload(String filename, long totalSizeBytes, int chunkSizeBytes,
-                                              int k, int m) {
+                                              int k, int m, boolean encrypted) {
         if (k < 1 || m < 1 || k + m > MAX_SHARDS) {
             throw new IllegalArgumentException("erasure coding needs k >= 1, m >= 1 and k + m <= " + MAX_SHARDS);
         }
@@ -367,7 +375,7 @@ public class CoordinatorServer {
                     + " machines (failure domains), but only " + targets.size() + " are available");
         }
         FileMetadata file = new FileMetadata(UUID.randomUUID().toString(), filename, totalSizeBytes,
-                chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), 1, k, m);
+                chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), 1, k, m, encrypted);
         store.insertFile(file);
         System.out.println("Erasure-coded upload started: " + file.fileName() + " (" + file.fileId() + ", "
                 + k + "+" + m + ")");
