@@ -144,6 +144,12 @@ public final class Dfs {
                 defaultValue = "${env:DFS_FAILURE_DOMAIN}")
         String failureDomain;
 
+        @Option(names = "--quota-gb",
+                description = "Most chunk data to store on this node, in GB; 0 = limited only by the disk "
+                        + "(env DFS_QUOTA_GB, default ${DEFAULT-VALUE}).",
+                defaultValue = "${env:DFS_QUOTA_GB:-0}")
+        double quotaGb;
+
         @Option(names = "--scrub-interval-hours",
                 description = "Hours between background integrity scans; 0 disables "
                         + "(env DFS_SCRUB_INTERVAL_HOURS, default ${DEFAULT-VALUE}).",
@@ -155,7 +161,7 @@ public final class Dfs {
             CoordinatorAddress c = new CoordinatorAddress(coordinator);
             new NodeServer(new NodeConfig(port, dataDir, advertiseHost, c.host, c.port, failureDomain,
                     NodeConfig.DEFAULT_HEARTBEAT_INTERVAL_MS, (long) (scrubIntervalHours * 3_600_000),
-                    NodeConfig.DEFAULT_SCRUB_BYTES_PER_SECOND)).start();
+                    NodeConfig.DEFAULT_SCRUB_BYTES_PER_SECOND, (long) (quotaGb * 1_000_000_000L))).start();
             return 0;
         }
     }
@@ -240,8 +246,8 @@ public final class Dfs {
             System.out.println();
             System.out.printf("Chunks: %d total, %d healthy, %d under-replicated, %d unavailable%n",
                     s.chunks(), s.healthy(), s.underReplicated(), s.unavailable());
-            System.out.printf("Repairs: %d in progress, %d completed, %d timed out%n",
-                    s.repairsInFlight(), s.repairsCompleted(), s.repairsAbandoned());
+            System.out.printf("Activity: %d in progress; %d repairs, %d rebalancing moves, %d surplus copies removed, %d timed out%n",
+                    s.tasksInFlight(), s.repairsCompleted(), s.movesCompleted(), s.surplusRemoved(), s.tasksAbandoned());
             return s.unavailable() > 0 ? 2 : 0; // non-zero lets scripts alert on unreadable data
         }
 

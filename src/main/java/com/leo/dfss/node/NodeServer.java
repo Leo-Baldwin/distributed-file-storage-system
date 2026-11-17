@@ -9,7 +9,7 @@ import com.leo.dfss.client.NodeSession;
 import com.leo.dfss.protocol.NodeChunksAdded;
 import com.leo.dfss.protocol.NodeChunksRemoved;
 import com.leo.dfss.protocol.NodeHeartbeatAck;
-import com.leo.dfss.protocol.ReplicateTask;
+import com.leo.dfss.protocol.NodeTask;
 import com.leo.dfss.protocol.NodeHeartbeat;
 import com.leo.dfss.protocol.NodeRegisterAck;
 import com.leo.dfss.protocol.NodeRegisterRequest;
@@ -153,7 +153,7 @@ public class NodeServer {
 
                 // One thread per client connection
                 NodeConnection connection = new NodeConnection(client, nextConnectionId++, chunkStore,
-                        unreportedChunks::add);
+                        unreportedChunks::add, config.quotaBytes());
                 connection.setDaemon(true);
                 connections.add(connection);
                 connection.start();
@@ -314,9 +314,26 @@ public class NodeServer {
         }
         NodeHeartbeatAck hbAck = gson.fromJson(ack.getHeader().getData(), NodeHeartbeatAck.class);
         if (hbAck.tasks() != null) {
-            for (ReplicateTask task : hbAck.tasks()) {
-                repairWorkers.submit(() -> replicate(task));
+            for (NodeTask task : hbAck.tasks()) {
+                repairWorkers.submit(() -> perform(task));
             }
+        }
+    }
+
+    private void perform(NodeTask task) {
+        if (task == null || !ChunkHashes.isValid(task.hash())) {
+            return;
+        }
+        if (NodeTask.DELETE.equals(task.action())) {
+            try {
+                if (chunkStore.delete(task.hash())) {
+                    unreportedRemovals.add(task.hash());
+                }
+            } catch (IOException e) {
+                System.out.println("Delete of " + task.hash() + " failed: " + e.getMessage());
+            }
+        } else if (NodeTask.REPLICATE.equals(task.action()) && task.target() != null) {
+            replicate(task);
         }
     }
 
@@ -324,23 +341,20 @@ public class NodeServer {
      * Carries out a repair task: pushes this node's copy of a chunk to another node. The copy is
      * verified first; a missing or corrupt copy is reported as removed instead of being spread.
      */
-    private void replicate(ReplicateTask task) {
+    private void replicate(NodeTask task) {
         try {
-            if (!ChunkHashes.isValid(task.hash())) {
-                return;
-            }
             byte[] bytes = chunkStore.get(task.hash());
             if (bytes == null || !ChunkHashes.sha256Hex(bytes).equals(task.hash())) {
                 chunkStore.deleteIfCorrupt(task.hash());
                 unreportedRemovals.add(task.hash());
                 return;
             }
-            try (NodeSession target = NodeSession.open(task.targetHost(), task.targetPort())) {
+            try (NodeSession target = NodeSession.open(task.target().host(), task.target().port())) {
                 target.uploadChunk(task.hash(), bytes);
             }
         } catch (IOException | RuntimeException e) {
             // The Coordinator notices the copy never arrived and retries, possibly via another holder
-            System.out.println("Repair of " + task.hash() + " to " + task.targetNodeId() + " failed: " + e.getMessage());
+            System.out.println("Copy of " + task.hash() + " to " + task.target() + " failed: " + e.getMessage());
         }
     }
 
@@ -395,8 +409,23 @@ public class NodeServer {
         return corrupt;
     }
 
-    /** Total or usable space on the disk holding the data directory, or 0 if unknown. */
+    /**
+     * Capacity (total=true) or free space for chunk data. With a quota, that's the quota and what
+     * is left of it (never more than the disk actually has free); otherwise the disk's figures.
+     */
     private long diskSpace(boolean total) {
+        if (config.quotaBytes() > 0) {
+            if (total) {
+                return config.quotaBytes();
+            }
+            long left = Math.max(0, config.quotaBytes() - chunkStore.usedBytes());
+            long disk = rawDiskSpace(false);
+            return disk > 0 ? Math.min(left, disk) : left;
+        }
+        return rawDiskSpace(total);
+    }
+
+    private long rawDiskSpace(boolean total) {
         try {
             var store = Files.getFileStore(config.dataDir());
             return total ? store.getTotalSpace() : store.getUsableSpace();
@@ -445,6 +474,16 @@ public class NodeServer {
         ServerSocket s = serverSocket;
         if (s == null) throw new IllegalStateException("Node is not listening yet");
         return s.getLocalPort();
+    }
+
+    /** @return bytes of chunk data this node stores */
+    public long usedBytes() {
+        return chunkStore.usedBytes();
+    }
+
+    /** @return the settings this node was started with */
+    public NodeConfig getConfig() {
+        return config;
     }
 
     /** @return this node's data directory */

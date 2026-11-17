@@ -234,7 +234,7 @@ public class CoordinatorServer {
     }
 
     /** @return repair tasks waiting for this node; handed out in its heartbeat reply */
-    public List<com.leo.dfss.protocol.ReplicateTask> takeRepairTasks(String nodeId) {
+    public List<com.leo.dfss.protocol.NodeTask> takeRepairTasks(String nodeId) {
         return repairPlanner.drainTasks(nodeId);
     }
 
@@ -322,6 +322,7 @@ public class CoordinatorServer {
         Map<String, NodeInfo> bestPerDomain = new HashMap<>();
         for (NodeInfo node : nodes.values()) {
             if (node.getStatus() != NodeInfo.Status.UP
+                    || node.getFreeBytes() <= 0                        // full (or at its quota)
                     || excludedDomains.contains(node.getFailureDomain())
                     || excludedNodes.contains(node.getNodeId())) {
                 continue;

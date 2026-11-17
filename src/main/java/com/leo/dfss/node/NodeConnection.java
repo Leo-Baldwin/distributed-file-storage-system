@@ -33,6 +33,7 @@ public class NodeConnection extends Thread {
     private final int connectionId;
     private final ChunkStore chunkStore;
     private final Consumer<String> onChunkStored; // called with the hash of each newly stored chunk
+    private final long quotaBytes;                // 0 = no quota
 
     private volatile boolean running = true;
 
@@ -44,11 +45,13 @@ public class NodeConnection extends Thread {
      * @param chunkStore    storage component responsible for chunk persistence
      * @param onChunkStored called with the hash of every chunk newly written to disk
      */
-    public NodeConnection(Socket socket, int connectionId, ChunkStore chunkStore, Consumer<String> onChunkStored) {
+    public NodeConnection(Socket socket, int connectionId, ChunkStore chunkStore, Consumer<String> onChunkStored,
+                          long quotaBytes) {
         this.socket = socket;
         this.connectionId = connectionId;
         this.chunkStore = chunkStore;
         this.onChunkStored = onChunkStored;
+        this.quotaBytes = quotaBytes;
     }
 
     @Override
@@ -131,6 +134,12 @@ public class NodeConnection extends Thread {
         String hash = request.hash();
         if (body == null) {
             sendUploadAck(writer, hash, "ERROR", "Missing chunk body");
+            return;
+        }
+
+        // Respect the node's storage quota (a chunk already held costs nothing)
+        if (quotaBytes > 0 && !chunkStore.has(hash) && chunkStore.usedBytes() + body.length > quotaBytes) {
+            sendUploadAck(writer, hash, "ERROR", "Node is full (quota " + quotaBytes + " bytes)");
             return;
         }
 

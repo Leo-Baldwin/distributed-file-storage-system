@@ -18,6 +18,7 @@ import java.util.Objects;
  * @param heartbeatIntervalMs how often to send heartbeats
  * @param scrubIntervalMs     pause between full background integrity scans (0 disables scrubbing)
  * @param scrubBytesPerSecond read-rate limit for scrubbing, so it never starves real traffic
+ * @param quotaBytes          most chunk data this node may store (0 = limited only by the disk)
  */
 public record NodeConfig(int port,
                          Path dataDir,
@@ -27,7 +28,8 @@ public record NodeConfig(int port,
                          String failureDomain,
                          long heartbeatIntervalMs,
                          long scrubIntervalMs,
-                         long scrubBytesPerSecond) {
+                         long scrubBytesPerSecond,
+                         long quotaBytes) {
 
     public static final int DEFAULT_PORT = 9100;
     public static final long DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
@@ -44,6 +46,7 @@ public record NodeConfig(int port,
         if (heartbeatIntervalMs <= 0) throw new IllegalArgumentException("heartbeatIntervalMs must be positive");
         if (scrubIntervalMs < 0) throw new IllegalArgumentException("scrubIntervalMs must not be negative");
         if (scrubBytesPerSecond <= 0) throw new IllegalArgumentException("scrubBytesPerSecond must be positive");
+        if (quotaBytes < 0) throw new IllegalArgumentException("quotaBytes must not be negative");
         if (advertiseHost != null && advertiseHost.isBlank()) advertiseHost = null;
         if (failureDomain == null || failureDomain.isBlank()) failureDomain = localHostName();
     }
@@ -51,13 +54,13 @@ public record NodeConfig(int port,
     /** A node on the given port and data directory, talking to a Coordinator on localhost. */
     public static NodeConfig local(int port, Path dataDir, int coordinatorPort) {
         return new NodeConfig(port, dataDir, null, "localhost", coordinatorPort, null,
-                DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_SCRUB_INTERVAL_MS, DEFAULT_SCRUB_BYTES_PER_SECOND);
+                DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_SCRUB_INTERVAL_MS, DEFAULT_SCRUB_BYTES_PER_SECOND, 0);
     }
 
     /** Returns a copy with a different failure domain. */
     public NodeConfig withFailureDomain(String domain) {
         return new NodeConfig(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, domain,
-                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond);
+                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes);
     }
 
     private static String localHostName() {

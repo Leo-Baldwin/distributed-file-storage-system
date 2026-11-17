@@ -51,15 +51,36 @@ final class TestCluster implements AutoCloseable {
         return cluster;
     }
 
-    /** Starts one more node in its own failure domain. */
+    /** Starts one more node in the given failure domain. */
     NodeServer addNode(String failureDomain) throws Exception {
+        return addNode(failureDomain, 0);
+    }
+
+    /** Starts one more node in the given failure domain, storing at most {@code quotaBytes} (0 = no quota). */
+    NodeServer addNode(String failureDomain, long quotaBytes) throws Exception {
         Path dataDir = baseDir.resolve("node-" + (nodes.size() + 1));
         NodeConfig config = new NodeConfig(0, dataDir, null, "localhost", coordinatorPort, failureDomain,
-                FAST_HEARTBEAT_MS, 0 /* tests trigger scrubs explicitly */, Long.MAX_VALUE);
-        NodeServer node = new NodeServer(config);
-        startDaemon("IT-Node-" + (nodes.size() + 1), node::start);
-        node.awaitReady(5, TimeUnit.SECONDS);
+                FAST_HEARTBEAT_MS, 0 /* tests trigger scrubs explicitly */, Long.MAX_VALUE, quotaBytes);
+        NodeServer node = startNode(config, nodes.size() + 1);
         nodes.add(node);
+        return node;
+    }
+
+    /**
+     * Starts a stopped node again with the same data directory, ID and domain, as when a host
+     * that was down comes back. Replaces it in {@link #nodes}.
+     */
+    NodeServer restartNode(NodeServer stopped) throws Exception {
+        int index = nodes.indexOf(stopped);
+        NodeServer node = startNode(stopped.getConfig(), index + 1);
+        nodes.set(index, node);
+        return node;
+    }
+
+    private static NodeServer startNode(NodeConfig config, int number) throws Exception {
+        NodeServer node = new NodeServer(config);
+        startDaemon("IT-Node-" + number, node::start);
+        node.awaitReady(5, TimeUnit.SECONDS);
         return node;
     }
 

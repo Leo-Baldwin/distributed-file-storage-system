@@ -11,8 +11,8 @@ import java.util.List;
  * @param unavailable     chunks with no readable copy right now (no holder is UP)
  */
 public record StatusResponse(List<NodeStatus> nodes, int chunks, int healthy, int underReplicated,
-                             int unavailable, int repairsInFlight, long repairsCompleted,
-                             long repairsAbandoned) {
+                             int unavailable, int tasksInFlight, long repairsCompleted,
+                             long movesCompleted, long surplusRemoved, long tasksAbandoned) {
 
     /** @param state "UP", "DOWN" (within the grace period) or "LOST" */
     public record NodeStatus(String nodeId, String host, int port, String failureDomain, String state,

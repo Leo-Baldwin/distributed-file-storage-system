@@ -163,11 +163,86 @@ class ReplicationEngineTest {
         }
 
         RepairPlanner.Health h = cluster.coordinator.health();
-        assertEquals(0, h.repairsInFlight() + h.repairsCompleted(), "a node rebooting shouldn't trigger re-replication");
+        assertEquals(0, h.tasksInFlight() + h.repairsCompleted(), "a node rebooting shouldn't trigger re-replication");
         assertEquals(h.chunks(), h.healthy(), "copies on a node within its grace period still count");
     }
 
+    @Test
+    void aReturningHost_hasItsSurplusCopiesCleanedUp() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 4);
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        Path input = randomFile("g.bin", 300_000, 9);
+        String fileId = new UploadOrchestratorClient(client).uploadFile(input);
+
+        NodeServer traveller = holdingNode();
+        killAndAwaitLost(traveller);
+        awaitHealthy(3, "loss not repaired"); // the 4th host now holds the copies instead
+
+        // The lost host comes back with its old copies: 4 live copies of each chunk
+        cluster.restartNode(traveller);
+        cluster.awaitActiveNodes(4);
+
+        TestCluster.awaitTrue(() -> everyChunkHasExactlyLiveCopies(3) && cluster.coordinator.health().tasksInFlight() == 0,
+                () -> "surplus copies were not removed: " + cluster.coordinator.health());
+        assertTrue(cluster.coordinator.health().surplusRemoved() > 0);
+        assertArrayEquals(Files.readAllBytes(input), download(client, fileId));
+    }
+
+    @Test
+    void aNewEmptyHost_takesOverDataUntilStorageIsBalanced() throws Exception {
+        long quota = 10_000_000; // each node may store 10 MB
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 0);
+        NodeServer first = cluster.addNode("machine-a", quota);
+        cluster.awaitActiveNodes(1);
+        ClientConfig client = cluster.client().withChunkSize(256 * 1024);
+        Path input = randomFile("h.bin", 6_000_000, 10);
+        String fileId = new UploadOrchestratorClient(client).uploadFile(input, 1); // 60% of the first node
+
+        NodeServer second = cluster.addNode("machine-b", quota);
+        cluster.awaitActiveNodes(2);
+
+        // Chunks move until the two nodes are within the 10-point threshold (allowing one chunk of slack)
+        TestCluster.awaitTrue(() -> {
+            double gap = Math.abs(fill(first, quota) - fill(second, quota));
+            return gap <= 0.10 + 0.03 && cluster.coordinator.health().tasksInFlight() == 0;
+        }, () -> "not balanced: " + fill(first, quota) + " vs " + fill(second, quota));
+
+        RepairPlanner.Health h = cluster.coordinator.health();
+        assertTrue(h.movesCompleted() > 0, "rebalancing should move chunks");
+        assertEquals(h.chunks(), h.healthy(), "a move never leaves a chunk short of copies");
+        assertTrue(first.getConfig().quotaBytes() >= first.usedBytes());
+        assertArrayEquals(Files.readAllBytes(input), download(client, fileId));
+    }
+
+    @Test
+    void aNodeAtItsQuota_refusesMoreData() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 0);
+        cluster.addNode("tiny", 100_000);
+        cluster.awaitActiveNodes(1);
+
+        RuntimeException e = assertThrows(RuntimeException.class, () -> new UploadOrchestratorClient(
+                cluster.client().withChunkSize(64 * 1024)).uploadFile(randomFile("big.bin", 1_000_000, 11), 1));
+        assertTrue(String.valueOf(e.getMessage()).contains("full"), e.getMessage());
+    }
+
     // ----------------------------------------------------------------- helpers
+
+    private static double fill(NodeServer node, long quota) {
+        return (double) node.usedBytes() / quota;
+    }
+
+    private boolean everyChunkHasExactlyLiveCopies(int copies) {
+        return allChunkHashesHeldByLiveNodes().stream().allMatch(h -> liveHolders(h) == copies);
+    }
+
+    /** Hashes of chunks on running nodes (stopped nodes' leftover files are ignored). */
+    private List<String> allChunkHashesHeldByLiveNodes() {
+        return cluster.nodes.stream()
+                .filter(n -> cluster.coordinator.getNodes().get(n.getNodeId()).getStatus() == NodeInfo.Status.UP)
+                .flatMap(n -> cluster.coordinator.getChunkLocations().hashesOf(n.getNodeId()).stream())
+                .distinct()
+                .toList();
+    }
 
     /** A node that currently holds at least one chunk (and is still running). */
     private NodeServer holdingNode() {
@@ -193,7 +268,7 @@ class ReplicationEngineTest {
     private void awaitHealthy(int copies, String message) throws InterruptedException {
         TestCluster.awaitTrue(() -> {
             RepairPlanner.Health h = cluster.coordinator.health();
-            return h.chunks() > 0 && h.healthy() == h.chunks() && h.repairsInFlight() == 0
+            return h.chunks() > 0 && h.healthy() == h.chunks() && h.tasksInFlight() == 0
                     && everyChunkHasLiveCopies(copies);
         }, () -> message + ": " + cluster.coordinator.health());
     }

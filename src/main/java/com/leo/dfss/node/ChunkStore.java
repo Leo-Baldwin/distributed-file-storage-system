@@ -40,12 +40,27 @@ public class ChunkStore {
     // Striped locks so a write and a scrub check of the same chunk can't interleave
     private final Object[] locks = new Object[64];
 
+    // Total bytes of chunk data on disk, kept current on every write and delete
+    private final java.util.concurrent.atomic.AtomicLong usedBytes = new java.util.concurrent.atomic.AtomicLong();
+
     public ChunkStore(Path baseDir) {
         this.baseDir = baseDir;
         this.chunksDir = baseDir.resolve("chunks");
         for (int i = 0; i < locks.length; i++) {
             locks[i] = new Object();
         }
+        try {
+            for (String hash : listHashes()) {
+                usedBytes.addAndGet(sizeOf(hash));
+            }
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException("Cannot scan " + chunksDir, e);
+        }
+    }
+
+    /** @return total bytes of chunk data stored */
+    public long usedBytes() {
+        return usedBytes.get();
     }
 
     private Object lockFor(String hash) {
@@ -80,6 +95,7 @@ public class ChunkStore {
             return false; // identical content already stored, and the stored copy is good
         }
         // Either new, or the existing copy is damaged (e.g. truncated by a power cut): (re)write it
+        long previousSize = sizeOf(hash);
 
         // Write to a temporary file, force it to disk, rename it into place, then force the
         // directory entry to disk. Only then is it safe to acknowledge the chunk as stored:
@@ -100,10 +116,28 @@ public class ChunkStore {
                 Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
             }
             forceDirectory(target.getParent());
+            usedBytes.addAndGet(data.length - previousSize);
         } finally {
             Files.deleteIfExists(temp);
         }
         return true;
+    }
+
+    /**
+     * Deletes a chunk (it has more copies in the cluster than it needs).
+     *
+     * @return true if it was present
+     */
+    public boolean delete(String hash) throws IOException {
+        ChunkHashes.requireValid(hash);
+        synchronized (lockFor(hash)) {
+            long size = sizeOf(hash);
+            boolean deleted = Files.deleteIfExists(pathFor(hash));
+            if (deleted) {
+                usedBytes.addAndGet(-size);
+            }
+            return deleted;
+        }
     }
 
     /**
@@ -118,7 +152,10 @@ public class ChunkStore {
             if (!Files.exists(path) || isIntact(path, hash)) {
                 return false;
             }
-            Files.deleteIfExists(path);
+            long size = sizeOf(hash);
+            if (Files.deleteIfExists(path)) {
+                usedBytes.addAndGet(-size);
+            }
             return true;
         }
     }

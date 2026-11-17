@@ -84,6 +84,12 @@ public final class ChunkLocations {
         return missing;
     }
 
+    /** @return the hashes {@code nodeId} has reported holding (a copy) */
+    public synchronized Set<String> hashesOf(String nodeId) {
+        Set<String> held = hashesByNode.get(nodeId);
+        return held == null ? Set.of() : Set.copyOf(held);
+    }
+
     /** @return number of chunks {@code nodeId} has reported */
     public synchronized int chunkCount(String nodeId) {
         Set<String> held = hashesByNode.get(nodeId);
