@@ -63,6 +63,12 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
   - **The cluster token** (`crypto/ClusterToken`) is held by every machine. `transport/Handshake` runs on every connection: `server` in `CoordinatorConnection` / `NodeConnection`, `client` in `CoordinatorClient` / `NodeSession` / `NodeServer`.
   - **Never** give storage nodes or the Coordinator the data key.
   - `TestCluster` runs authenticated. The CLI tests pass `--cluster-token-file cluster.tokenFile` and use `--key-file` / `--passphrase-file` in temp directories. Never touch the real `~/.config/dfs`.
+- **Catalog backup** (`coordinator/CatalogBackup`):
+  - The Coordinator exports committed files (`MetadataStore.exportCatalog`), then gzips them and encrypts them with a token-derived key.
+  - It stores the result as chunks (in `requiredCopies` at 3 copies) and hands each node a MAC'd pointer (`STORE_CATALOG_POINTER` task, saved as `<dataDir>/catalog-pointer.json`, never going backwards).
+  - `--recover-catalog` takes pointers from `NODE_REGISTER`, waits for them to settle, fetches, decrypts, then calls `importCatalog` and `reloadCatalog`.
+- **Gzip hides plaintext from byte searches.** A "scan for the name" test proves nothing about compressed data. Check that it can't be decompressed or decrypted instead (see `CatalogBackupTest`).
+- **zsh doesn't split unquoted variables.** In manual runs, use `${=VAR}` for option lists.
 - **Mutation checks with Maven:** separate several test classes with **commas** (`-Dtest=A,B`). `+` only separates methods within one class (`A#m1+m2`). With `-Dsurefire.failIfNoSpecifiedTests=false`, a wrong pattern silently runs nothing and "passes".
 - **Validate untrusted input at the edge.** Anything from the network is untrusted: hashes, IDs, file names, lengths. Chunk hashes must pass `ChunkHashes.isValid`; file names must be plain names with no separators.
 - **Output:** client progress goes to stderr, and stdout carries results only (for example, file IDs), so `dfs` can be scripted. Failures exit non-zero.

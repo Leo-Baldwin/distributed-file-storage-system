@@ -10,6 +10,8 @@ import java.util.List;
  * - {@code DELETE}: remove your copy of {@code hash}; the chunk has more copies than it needs.
  * - {@code RECONSTRUCT}: rebuild erasure-coded shard {@code shardIndex} (whose hash is
  *   {@code hash}) of a k+m stripe from any k of the {@code sources}, verify it, and store it.
+ * - {@code STORE_CATALOG_POINTER}: keep {@code payload} (a pointer to the newest backup of the
+ *   Coordinator's catalog) if it is newer than the one this node already holds.
  *
  * @param target       destination for REPLICATE; null otherwise
  * @param ttlMs        the node must discard the task if it can't start it within this long of
@@ -19,28 +21,36 @@ import java.util.List;
  * @param dataShards   RECONSTRUCT: k
  * @param parityShards RECONSTRUCT: m
  * @param sources      RECONSTRUCT: surviving shards of the stripe and a node holding each
+ * @param payload      STORE_CATALOG_POINTER: the pointer, as JSON
  */
 public record NodeTask(String action, String hash, NodeEndpoint target, long ttlMs,
-                       int shardIndex, int dataShards, int parityShards, List<ShardSource> sources) {
+                       int shardIndex, int dataShards, int parityShards, List<ShardSource> sources,
+                       String payload) {
 
     public static final String REPLICATE = "REPLICATE";
     public static final String DELETE = "DELETE";
     public static final String RECONSTRUCT = "RECONSTRUCT";
+    public static final String STORE_CATALOG_POINTER = "STORE_CATALOG_POINTER";
 
     /** One surviving shard of a stripe, and a node it can be fetched from. */
     public record ShardSource(int shardIndex, String hash, NodeEndpoint node) {
     }
 
     public static NodeTask replicate(String hash, NodeEndpoint target, long ttlMs) {
-        return new NodeTask(REPLICATE, hash, target, ttlMs, 0, 0, 0, null);
+        return new NodeTask(REPLICATE, hash, target, ttlMs, 0, 0, 0, null, null);
     }
 
     public static NodeTask delete(String hash, long ttlMs) {
-        return new NodeTask(DELETE, hash, null, ttlMs, 0, 0, 0, null);
+        return new NodeTask(DELETE, hash, null, ttlMs, 0, 0, 0, null, null);
     }
 
     public static NodeTask reconstruct(String hash, int shardIndex, int dataShards, int parityShards,
                                        List<ShardSource> sources, long ttlMs) {
-        return new NodeTask(RECONSTRUCT, hash, null, ttlMs, shardIndex, dataShards, parityShards, sources);
+        return new NodeTask(RECONSTRUCT, hash, null, ttlMs, shardIndex, dataShards, parityShards, sources, null);
+    }
+
+    public static NodeTask storeCatalogPointer(String pointerJson, long ttlMs) {
+        // A placeholder hash keeps the node's generic task validation happy; the payload is what matters
+        return new NodeTask(STORE_CATALOG_POINTER, "0".repeat(64), null, ttlMs, 0, 0, 0, null, pointerJson);
     }
 }

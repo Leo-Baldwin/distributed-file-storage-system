@@ -249,6 +249,7 @@ public class NodeServer {
         request.setPort(serverSocket.getLocalPort());
         request.setCapacityBytes(diskSpace(true));
         request.setFreeBytes(diskSpace(false));
+        request.setCatalogPointer(readCatalogPointer()); // lets a replacement Coordinator find the catalog
         request.setFailureDomain(config.failureDomain());
 
         writer.send(new Message("NODE_REGISTER", gson.toJson(request)), null);
@@ -358,7 +359,51 @@ public class NodeServer {
             replicate(task);
         } else if (NodeTask.RECONSTRUCT.equals(task.action()) && task.sources() != null) {
             reconstruct(task);
+        } else if (NodeTask.STORE_CATALOG_POINTER.equals(task.action()) && task.payload() != null) {
+            storeCatalogPointer(task.payload());
         }
+    }
+
+    private Path catalogPointerFile() {
+        return config.dataDir().resolve("catalog-pointer.json");
+    }
+
+    /**
+     * Keeps the newest pointer to the Coordinator's catalog backup. If the Coordinator is ever
+     * lost, a replacement asks the nodes for these to find and restore the catalog.
+     */
+    synchronized void storeCatalogPointer(String json) {
+        try {
+            long incoming = generationOf(json);
+            String existing = readCatalogPointer();
+            if (existing != null && generationOf(existing) >= incoming) {
+                return; // never go backwards
+            }
+            Path temp = Files.createTempFile(config.dataDir(), ".catalog-pointer-", ".tmp");
+            try {
+                Files.writeString(temp, json);
+                Files.move(temp, catalogPointerFile(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } catch (IOException | RuntimeException e) {
+            System.out.println("Couldn't store catalog pointer: " + e.getMessage());
+        }
+    }
+
+    /** @return the catalog pointer this node holds (JSON), or null */
+    public String readCatalogPointer() {
+        try {
+            return Files.exists(catalogPointerFile()) ? Files.readString(catalogPointerFile()) : null;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static long generationOf(String json) {
+        com.google.gson.JsonObject o = gson.fromJson(json, com.google.gson.JsonObject.class);
+        return o.get("generation").getAsLong();
     }
 
     /**

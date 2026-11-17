@@ -447,7 +447,7 @@ public final class RepairPlanner {
     }
 
     /** Appends atomically, so a concurrent {@link #drainTasks} can't lose the task. */
-    private void enqueue(String nodeId, NodeTask task) {
+    void enqueue(String nodeId, NodeTask task) {
         queued.compute(nodeId, (k, q) -> {
             Deque<NodeTask> deque = q == null ? new ArrayDeque<>() : q;
             deque.add(task);

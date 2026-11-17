@@ -107,6 +107,17 @@ public final class Dfs {
         @Option(names = "--insecure-no-auth", description = "Accept connections without a cluster token. Unsafe.")
         boolean insecure;
 
+        @Option(names = "--recover-catalog",
+                description = "Rebuild the file catalog from the newest backup the nodes hold. For a replacement "
+                        + "Coordinator after the original's data was lost; start it with an empty --data-dir.")
+        boolean recoverCatalog;
+
+        @Option(names = "--catalog-interval-seconds",
+                description = "How often to back up the catalog into the cluster if it changed "
+                        + "(env DFS_CATALOG_INTERVAL_SECONDS, default ${DEFAULT-VALUE}).",
+                defaultValue = "${env:DFS_CATALOG_INTERVAL_SECONDS:-60}")
+        long catalogIntervalSeconds;
+
         @Option(names = "--lost-after-minutes",
                 description = "How long a node may be down before its copies are recreated elsewhere "
                         + "(env DFS_LOST_AFTER_MINUTES, default ${DEFAULT-VALUE}).",
@@ -121,7 +132,7 @@ public final class Dfs {
                     lostAfterMinutes * 60_000,
                     CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS,
                     CoordinatorConfig.DEFAULT_TASK_TTL_MS,
-                    serverToken(clusterTokenFile, insecure))).start();
+                    serverToken(clusterTokenFile, insecure), catalogIntervalSeconds * 1000, recoverCatalog)).start();
             return 0;
         }
     }

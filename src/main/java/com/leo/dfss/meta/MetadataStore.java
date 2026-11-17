@@ -109,6 +109,7 @@ public final class MetadataStore implements AutoCloseable {
                     PRIMARY KEY (file_id, chunk_index, shard_index)
                 )""");
         st.execute("CREATE INDEX IF NOT EXISTS file_shards_by_hash ON file_shards(hash)");
+        st.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
         st.execute("""
                 CREATE TABLE IF NOT EXISTS file_chunks (
                     file_id     TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
@@ -377,6 +378,126 @@ public final class MetadataStore implements AutoCloseable {
             throw new MetadataException("loadStripes", e);
         }
         return stripes;
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    public synchronized String getSetting(String key) {
+        try (PreparedStatement ps = db.prepareStatement("SELECT value FROM settings WHERE key = ?")) {
+            ps.setString(1, key);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("getSetting", e);
+        }
+    }
+
+    public synchronized void putSetting(String key, String value) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")) {
+            ps.setString(1, key);
+            ps.setString(2, value);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            throw new MetadataException("putSetting", e);
+        }
+    }
+
+    // ---------------------------------------------------------------- catalog backup
+
+    /** @return every committed file, with its chunk and shard lists */
+    public synchronized List<CatalogSnapshot.FileEntry> exportCatalog() {
+        List<CatalogSnapshot.FileEntry> files = new ArrayList<>();
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("""
+                     SELECT file_id, name, size_bytes, chunk_size, copies, data_shards, parity_shards, encrypted,
+                            manifest_mac, created_ms
+                     FROM files WHERE status = 'COMPLETE' ORDER BY file_id""")) {
+            while (rs.next()) {
+                String id = rs.getString(1);
+                files.add(new CatalogSnapshot.FileEntry(id, rs.getString(2), rs.getLong(3), rs.getInt(4), rs.getInt(5),
+                        rs.getInt(6), rs.getInt(7), rs.getInt(8) != 0, rs.getString(9), rs.getLong(10),
+                        null, null));
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("exportCatalog", e);
+        }
+        List<CatalogSnapshot.FileEntry> complete = new ArrayList<>(files.size());
+        for (CatalogSnapshot.FileEntry f : files) {
+            complete.add(new CatalogSnapshot.FileEntry(f.fileId(), f.name(), f.sizeBytes(), f.chunkSizeBytes(), f.copies(),
+                    f.dataShards(), f.parityShards(), f.encrypted(), f.manifestMac(), f.createdEpochMs(),
+                    getFileChunks(f.fileId()), f.dataShards() > 0 ? getFileShards(f.fileId()) : List.of()));
+        }
+        return complete;
+    }
+
+    /**
+     * Restores files from a catalog snapshot, as COMPLETE. Files already present are left alone.
+     *
+     * @return number of files imported
+     */
+    public synchronized int importCatalog(List<CatalogSnapshot.FileEntry> files, long importedEpochMs) {
+        int imported = 0;
+        try {
+            db.setAutoCommit(false);
+            try {
+                for (CatalogSnapshot.FileEntry f : files) {
+                    try (PreparedStatement ps = db.prepareStatement("""
+                            INSERT OR IGNORE INTO files (file_id, name, size_bytes, chunk_size, status, created_ms,
+                                committed_ms, copies, data_shards, parity_shards, encrypted, manifest_mac)
+                            VALUES (?, ?, ?, ?, 'COMPLETE', ?, ?, ?, ?, ?, ?, ?)""")) {
+                        ps.setString(1, f.fileId());
+                        ps.setString(2, f.name());
+                        ps.setLong(3, f.sizeBytes());
+                        ps.setInt(4, f.chunkSizeBytes());
+                        ps.setLong(5, f.createdEpochMs());
+                        ps.setLong(6, importedEpochMs);
+                        ps.setInt(7, f.copies());
+                        ps.setInt(8, f.dataShards());
+                        ps.setInt(9, f.parityShards());
+                        ps.setInt(10, f.encrypted() ? 1 : 0);
+                        ps.setString(11, f.manifestMac());
+                        if (ps.executeUpdate() == 0) {
+                            continue; // already known
+                        }
+                    }
+                    try (PreparedStatement ps = db.prepareStatement(
+                            "INSERT INTO file_chunks (file_id, chunk_index, hash) VALUES (?, ?, ?)")) {
+                        for (int i = 0; i < f.chunkHashes().size(); i++) {
+                            ps.setString(1, f.fileId());
+                            ps.setInt(2, i);
+                            ps.setString(3, f.chunkHashes().get(i));
+                            ps.addBatch();
+                        }
+                        ps.executeBatch();
+                    }
+                    try (PreparedStatement ps = db.prepareStatement(
+                            "INSERT INTO file_shards (file_id, chunk_index, shard_index, hash) VALUES (?, ?, ?, ?)")) {
+                        for (int c = 0; c < f.shardHashes().size(); c++) {
+                            for (int s = 0; s < f.shardHashes().get(c).size(); s++) {
+                                ps.setString(1, f.fileId());
+                                ps.setInt(2, c);
+                                ps.setInt(3, s);
+                                ps.setString(4, f.shardHashes().get(c).get(s));
+                                ps.addBatch();
+                            }
+                        }
+                        ps.executeBatch();
+                    }
+                    imported++;
+                }
+                db.commit();
+                return imported;
+            } catch (SQLException e) {
+                db.rollback();
+                throw e;
+            } finally {
+                db.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("importCatalog", e);
+        }
     }
 
     @Override

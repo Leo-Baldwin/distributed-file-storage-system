@@ -63,6 +63,8 @@ public class CoordinatorServer {
     private final List<MetadataStore.Stripe> stripes = new CopyOnWriteArrayList<>();
     private final java.util.Set<String> shardHashes = ConcurrentHashMap.newKeySet();
 
+    private final CatalogBackup catalogBackup;
+
     // Node registry: nodeId -> NodeInfo (restored from the store at startup, all DOWN until they register)
     private final Map<String, NodeInfo> nodes = new ConcurrentHashMap<>();
 
@@ -111,6 +113,11 @@ public class CoordinatorServer {
             shardHashes.addAll(s.shardHashes());
         }
         repairPlanner = new RepairPlanner(this, config.lostAfterMs(), config.taskTtlMs());
+        catalogBackup = new CatalogBackup(this, store, config.clusterToken(), config.recoverCatalog(),
+                3 * config.sweepIntervalMs());
+        for (String h : catalogBackup.currentChunks()) {
+            requiredCopies.merge(h, CatalogBackup.COPIES, Math::max);
+        }
     }
 
     public static void main(String[] args) {
@@ -133,6 +140,7 @@ public class CoordinatorServer {
 
             startNodeSweeper();
             startRepairLoop();
+            startCatalogBackups();
 
             int nextConnectionId = 1;
 
@@ -254,6 +262,71 @@ public class CoordinatorServer {
                 System.out.println("Repair cycle failed: " + e); // keep the loop alive
             }
         }, config.repairIntervalMs(), config.repairIntervalMs(), TimeUnit.MILLISECONDS);
+    }
+
+    /** Backs up the catalog into the cluster when it changes; while recovering, tries to restore it. */
+    private void startCatalogBackups() {
+        repairLoop.scheduleWithFixedDelay(() -> {
+            try {
+                catalogBackup.maybeBackUp(); // no-op unless files changed since the last backup
+            } catch (RuntimeException e) {
+                System.out.println("Catalog backup failed: " + e);
+            }
+        }, config.catalogIntervalMs(), config.catalogIntervalMs(), TimeUnit.MILLISECONDS);
+        repairLoop.scheduleWithFixedDelay(() -> {
+            try {
+                if (catalogBackup.isRecovering()) {
+                    catalogBackup.maybeRecover();
+                }
+            } catch (RuntimeException e) {
+                System.out.println("Catalog recovery failed: " + e);
+            }
+        }, config.sweepIntervalMs(), config.sweepIntervalMs(), TimeUnit.MILLISECONDS);
+    }
+
+    /** Runs a catalog backup now if the catalog changed (tests and diagnostics). */
+    public void backUpCatalogNow() {
+        catalogBackup.maybeBackUp();
+    }
+
+    /** @return true while this Coordinator is waiting to restore its catalog from the cluster */
+    public boolean isRecoveringCatalog() {
+        return catalogBackup.isRecovering();
+    }
+
+    /** A node reported the newest catalog pointer it holds (only used while recovering). */
+    void offerCatalogPointer(String pointerJson) {
+        catalogBackup.offerPointer(pointerJson);
+    }
+
+    /** The newest catalog backup's chunks replace the previous one's on the repair checklist. */
+    void catalogChunksChanged(List<String> previous, List<String> current) {
+        for (String h : previous) {
+            if (!current.contains(h)) requiredCopies.remove(h);
+        }
+        for (String h : current) {
+            requiredCopies.merge(h, CatalogBackup.COPIES, Math::max);
+        }
+    }
+
+    /** After a catalog restore: rebuild everything derived from the metadata store. */
+    void reloadCatalog() {
+        requiredCopies.clear();
+        requiredCopies.putAll(store.loadRequiredCopies());
+        for (String h : catalogBackup.currentChunks()) {
+            requiredCopies.merge(h, CatalogBackup.COPIES, Math::max);
+        }
+        List<MetadataStore.Stripe> loaded = store.loadStripes();
+        stripes.clear();
+        stripes.addAll(loaded);
+        shardHashes.clear();
+        for (MetadataStore.Stripe s : loaded) {
+            shardHashes.addAll(s.shardHashes());
+        }
+    }
+
+    void enqueueTask(String nodeId, com.leo.dfss.protocol.NodeTask task) {
+        repairPlanner.enqueue(nodeId, task);
     }
 
     /** @return repair tasks waiting for this node; handed out in its heartbeat reply */
@@ -464,6 +537,7 @@ public class CoordinatorServer {
         for (String hash : chunkHashes) {
             requiredCopies.merge(hash, file.get().copies(), Math::max);
         }
+        catalogBackup.markDirty();
         System.out.println("Committed " + file.get().fileName() + " (" + fileId + "), "
                 + chunkHashes.size() + " chunk(s)");
         return new CommitOutcome("OK", 0, "File committed");
@@ -501,6 +575,7 @@ public class CoordinatorServer {
             shardHashes.addAll(shards.get(c));
         }
         stripes.addAll(added); // one copy, not one per stripe
+        catalogBackup.markDirty();
         System.out.println("Committed " + file.fileName() + " (" + file.fileId() + "), " + shards.size()
                 + " chunk(s) as " + file.dataShards() + "+" + file.parityShards() + " stripes");
         return new CommitOutcome("OK", 0, "File committed");
@@ -574,6 +649,11 @@ public class CoordinatorServer {
 
         System.out.println("Node " + node.getNodeId() + " registered at " + host + ":" + port
                 + " (domain " + domain + ")");
+        // Bring the node's copy of the catalog pointer up to date
+        String pointer = catalogBackup.currentPointerJson();
+        if (pointer != null) {
+            repairPlanner.enqueue(nodeId, com.leo.dfss.protocol.NodeTask.storeCatalogPointer(pointer, config.taskTtlMs()));
+        }
         return sessionId;
     }
 

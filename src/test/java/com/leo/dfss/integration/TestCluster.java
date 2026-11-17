@@ -99,10 +99,28 @@ final class TestCluster implements AutoCloseable {
         coordinator = startCoordinator(coordinatorPort);
     }
 
+    /**
+     * The Coordinator's machine is lost: its data directory is destroyed, and a replacement starts
+     * on the same address with an empty data directory and {@code --recover-catalog}.
+     */
+    void replaceCoordinatorAfterLosingItsData(boolean recoverCatalog) throws Exception {
+        coordinator.shutdown();
+        Path dir = baseDir.resolve("coordinator");
+        try (var files = java.nio.file.Files.walk(dir)) {
+            files.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+        }
+        recover = recoverCatalog;
+        coordinator = startCoordinator(coordinatorPort);
+        recover = false;
+    }
+
+    private boolean recover;
+
     /** Fast timings so failures are noticed and repaired within a second or two. */
     private CoordinatorServer startCoordinator(int port) throws Exception {
         CoordinatorConfig config = new CoordinatorConfig(port, baseDir.resolve("coordinator"),
-                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500, token);
+                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500, token)
+                .withCatalog(CoordinatorConfig.DEFAULT_CATALOG_INTERVAL_MS, recover);
         CoordinatorServer coordinator = new CoordinatorServer(config);
         startDaemon("IT-Coordinator", coordinator::start);
         coordinator.awaitReady(5, TimeUnit.SECONDS);

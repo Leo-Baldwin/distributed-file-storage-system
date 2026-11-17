@@ -195,9 +195,16 @@ Two separate secrets protect the cluster:
 
 `dfs cluster-token --out FILE` creates the token. The Coordinator and Nodes refuse to start without one unless given `--insecure-no-auth`.
 
+**Catalog backup and recovery.** The Coordinator's catalog (which chunks make up which file) is backed up into the cluster itself:
+- **Backup:** whenever files have changed (every 60 s by default), the catalog is compressed, encrypted with AES-256-GCM under a key derived from the cluster token, and stored as ordinary chunks. The replication engine keeps those chunks at 3 copies.
+- **Pointers:** every node holds a small authenticated pointer to the newest backup.
+- **Recovery:** if the Coordinator's machine is lost, start a replacement with an empty data directory and `--recover-catalog`. It collects pointers from the nodes, picks the newest valid one, and restores the catalog from the cluster.
+- **Proof:** a test and a real-process drill delete the Coordinator's data completely and read every file back.
+- **What it reveals:** machines holding the token could read the catalog (sizes, which chunks belong together). Encrypted files' names stay encrypted under your data key, and each encrypted file's authenticated record is still checked on download.
+
 **Not covered yet:**
 - Connections are authenticated (every message) but not encrypted. File data is already encrypted, but chunk hashes, sizes and control messages are visible on the network. Run the cluster over WireGuard or Tailscale for network privacy (Phase 7).
-- The Coordinator's metadata still lives on one host (Phase 5).
+- Recovery is manual: losing the Coordinator stops uploads and downloads until a replacement is started. Automatic failover between several Coordinators comes in Phase 5.
 
 ### On-Disk Storage Layout
 
@@ -426,6 +433,8 @@ Every setting can be passed as a flag or as an environment variable. A flag wins
 | Coordinator data directory | `coordinator --data-dir` | `DFS_DATA_DIR` | `coordinator-data` |
 | Default copies per file | `coordinator --replication-factor` | `DFS_REPLICATION_FACTOR` | `3` |
 | Grace period before a down host is lost | `coordinator --lost-after-minutes` | `DFS_LOST_AFTER_MINUTES` | `10` |
+| Catalog backup interval | `coordinator --catalog-interval-seconds` | `DFS_CATALOG_INTERVAL_SECONDS` | `60` |
+| Restore the catalog from the cluster | `coordinator --recover-catalog` | | off |
 | Node listen port | `node --port` | `DFS_PORT` | `9100` |
 | Node data directory | `node --data-dir` | `DFS_DATA_DIR` | `node-data` |
 | Coordinator address | `--coordinator` (node, put, get) | `DFS_COORDINATOR` | `localhost:9000` |
@@ -460,7 +469,7 @@ Fixed limits:
 
 ### Current Limitations
 
-- **Single Coordinator** — The Coordinator's metadata survives restarts, but it lives on one host. If that host's disk is lost, the chunks on the Nodes can't be reassembled into files. Replicating the metadata across hosts is planned (Phases 4–5).
+- **Single Coordinator** — Its catalog is backed up into the cluster and can be restored on any machine (`--recover-catalog`), but that's a manual step, and uploads and downloads stop until it's done. Automatic failover comes in Phase 5. Files committed after the last backup (60 s by default) aren't in it.
 - **Connections aren't encrypted** — Every message is authenticated, and file data is encrypted before it's sent, but chunk hashes, sizes and control messages are visible on the network. Use WireGuard or Tailscale (Phase 7).
 - **Planning scales with the number of chunks** — Each repair cycle re-examines every chunk and stripe. That's fine for a home cluster, but it will need an incremental index at around a million chunks.
 - **Clients are trusted** — The Coordinator doesn't check that an erasure-coded stripe really encodes its chunk. Any client holding the cluster token can commit, so a buggy client could commit a stripe that can't be decoded. Downloads would still never return wrong data (every decoded chunk is verified), but rebuilds of that stripe would keep failing.

@@ -20,11 +20,29 @@ import java.util.Objects;
  *                           deletes can never both be live.
  * @param clusterToken       secret every peer must prove it holds; null disables authentication
  *                           (explicitly insecure setups only)
+ * @param catalogIntervalMs  how often to back up the catalog into the cluster, if it changed
+ * @param recoverCatalog     rebuild the catalog from the newest backup the nodes report (for a
+ *                           replacement Coordinator with an empty data directory)
  */
 public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
                                 long heartbeatTimeoutMs, long sweepIntervalMs,
                                 long lostAfterMs, long repairIntervalMs, long taskTtlMs,
-                                com.leo.dfss.crypto.ClusterToken clusterToken) {
+                                com.leo.dfss.crypto.ClusterToken clusterToken,
+                                long catalogIntervalMs, boolean recoverCatalog) {
+
+    public static final long DEFAULT_CATALOG_INTERVAL_MS = 60_000;
+
+    public CoordinatorConfig(int port, Path dataDir, int replicationFactor, long heartbeatTimeoutMs,
+                             long sweepIntervalMs, long lostAfterMs, long repairIntervalMs, long taskTtlMs,
+                             com.leo.dfss.crypto.ClusterToken clusterToken) {
+        this(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs, lostAfterMs, repairIntervalMs,
+                taskTtlMs, clusterToken, DEFAULT_CATALOG_INTERVAL_MS, false);
+    }
+
+    public CoordinatorConfig withCatalog(long intervalMs, boolean recover) {
+        return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
+                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, intervalMs, recover);
+    }
 
     /** Without authentication. */
     public CoordinatorConfig(int port, Path dataDir, int replicationFactor, long heartbeatTimeoutMs,
@@ -35,7 +53,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
 
     public CoordinatorConfig withClusterToken(com.leo.dfss.crypto.ClusterToken token) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
-                lostAfterMs, repairIntervalMs, taskTtlMs, token);
+                lostAfterMs, repairIntervalMs, taskTtlMs, token, catalogIntervalMs, recoverCatalog);
     }
 
     public static final int DEFAULT_PORT = 9000;
@@ -52,7 +70,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
         Objects.requireNonNull(dataDir, "dataDir");
         if (replicationFactor < 1) throw new IllegalArgumentException("replicationFactor must be >= 1");
         if (heartbeatTimeoutMs <= 0 || sweepIntervalMs <= 0 || lostAfterMs < 0 || repairIntervalMs <= 0
-                || taskTtlMs <= 0) {
+                || taskTtlMs <= 0 || catalogIntervalMs <= 0) {
             throw new IllegalArgumentException("timeouts and intervals must be positive");
         }
     }
