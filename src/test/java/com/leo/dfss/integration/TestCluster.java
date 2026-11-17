@@ -24,6 +24,10 @@ final class TestCluster implements AutoCloseable {
 
     private final Path baseDir;
     private final long lostAfterMs;
+
+    // Every test cluster is authenticated, so the whole suite exercises the handshake
+    final com.leo.dfss.crypto.ClusterToken token = com.leo.dfss.crypto.ClusterToken.generate();
+    Path tokenFile;
     CoordinatorServer coordinator;
     final List<NodeServer> nodes = new ArrayList<>();
     private int coordinatorPort;
@@ -42,6 +46,8 @@ final class TestCluster implements AutoCloseable {
      */
     static TestCluster start(Path baseDir, int nodeCount, long lostAfterMs) throws Exception {
         TestCluster cluster = new TestCluster(baseDir, lostAfterMs);
+        cluster.tokenFile = baseDir.resolve("cluster-token");
+        cluster.token.save(cluster.tokenFile);
         cluster.coordinator = cluster.startCoordinator(0);
         cluster.coordinatorPort = cluster.coordinator.getPort();
         for (int i = 1; i <= nodeCount; i++) {
@@ -60,7 +66,7 @@ final class TestCluster implements AutoCloseable {
     NodeServer addNode(String failureDomain, long quotaBytes) throws Exception {
         Path dataDir = baseDir.resolve("node-" + (nodes.size() + 1));
         NodeConfig config = new NodeConfig(0, dataDir, null, "localhost", coordinatorPort, failureDomain,
-                FAST_HEARTBEAT_MS, 0 /* tests trigger scrubs explicitly */, Long.MAX_VALUE, quotaBytes);
+                FAST_HEARTBEAT_MS, 0 /* tests trigger scrubs explicitly */, Long.MAX_VALUE, quotaBytes, token);
         NodeServer node = startNode(config, nodes.size() + 1);
         nodes.add(node);
         return node;
@@ -96,7 +102,7 @@ final class TestCluster implements AutoCloseable {
     /** Fast timings so failures are noticed and repaired within a second or two. */
     private CoordinatorServer startCoordinator(int port) throws Exception {
         CoordinatorConfig config = new CoordinatorConfig(port, baseDir.resolve("coordinator"),
-                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500);
+                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500, token);
         CoordinatorServer coordinator = new CoordinatorServer(config);
         startDaemon("IT-Coordinator", coordinator::start);
         coordinator.awaitReady(5, TimeUnit.SECONDS);
@@ -105,7 +111,7 @@ final class TestCluster implements AutoCloseable {
 
     /** Client config pointing at this cluster's Coordinator, with small chunks for fast tests. */
     ClientConfig client() {
-        return ClientConfig.local(coordinatorPort);
+        return ClientConfig.local(coordinatorPort).withClusterToken(token);
     }
 
     void awaitActiveNodes(int expected) throws InterruptedException {

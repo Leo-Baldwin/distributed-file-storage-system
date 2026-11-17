@@ -135,7 +135,7 @@ public class UploadOrchestratorClient {
         ExecutorService pool = Executors.newFixedThreadPool(targets.size());
         try (var in = Files.newInputStream(filePath)) {
             for (NodeEndpoint target : targets) {
-                sessions.add(NodeSession.open(target.host(), target.port()));
+                sessions.add(NodeSession.open(target.host(), target.port(), config.clusterToken()));
             }
 
             byte[] buffer = new byte[chunkSizeBytes];
@@ -204,7 +204,7 @@ public class UploadOrchestratorClient {
         ExecutorService pool = Executors.newFixedThreadPool(targets.size());
         try (var in = Files.newInputStream(filePath)) {
             for (NodeEndpoint target : targets) {
-                sessions.add(NodeSession.open(target.host(), target.port()));
+                sessions.add(NodeSession.open(target.host(), target.port(), config.clusterToken()));
             }
             byte[] buffer = new byte[chunkSizeBytes];
             int chunks = 0;

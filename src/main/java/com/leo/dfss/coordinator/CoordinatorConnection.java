@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.leo.dfss.common.ChunkHashes;
 import com.leo.dfss.protocol.*;
+import com.leo.dfss.transport.Handshake;
 import com.leo.dfss.transport.ReceivedMessage;
 import com.leo.dfss.transport.TcpMessageReader;
 import com.leo.dfss.transport.TcpMessageWriter;
@@ -50,7 +51,10 @@ public class CoordinatorConnection extends Thread {
             TcpMessageWriter writer = new TcpMessageWriter(socket.getOutputStream());
 
             // Send initial welcome message so client knows connection is established
-            writer.send(new Message("WELCOME", "Connection " + connectionId + " ready."), null);
+            if (!Handshake.server(socket, reader, writer, coordinator.getConfig().clusterToken(),
+                    "Connection " + connectionId + " ready.")) {
+                return; // not a member of this cluster; the finally block closes the socket
+            }
 
             while (running) {
                 ReceivedMessage received = reader.read();

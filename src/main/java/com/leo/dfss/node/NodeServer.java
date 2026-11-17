@@ -153,7 +153,7 @@ public class NodeServer {
 
                 // One thread per client connection
                 NodeConnection connection = new NodeConnection(client, nextConnectionId++, chunkStore,
-                        unreportedChunks::add, config.quotaBytes());
+                        unreportedChunks::add, config.quotaBytes(), config.clusterToken());
                 connection.setDaemon(true);
                 connections.add(connection);
                 connection.start();
@@ -182,8 +182,8 @@ public class NodeServer {
                     TcpMessageReader reader = new TcpMessageReader(socket.getInputStream());
                     TcpMessageWriter writer = new TcpMessageWriter(socket.getOutputStream());
 
-                    // Read WELCOME message from Coordinator
-                    reader.read();
+                    // WELCOME, then prove (mutually) that we both belong to this cluster
+                    com.leo.dfss.transport.Handshake.client(reader, writer, config.clusterToken());
 
                     register(reader, writer);
                     sendFullInventory(reader, writer);
@@ -380,7 +380,7 @@ public class NodeServer {
                 if (idx < 0 || idx >= rs.totalShards() || shards[idx] != null || !ChunkHashes.isValid(source.hash())) {
                     continue;
                 }
-                try (NodeSession peer = NodeSession.open(source.node().host(), source.node().port())) {
+                try (NodeSession peer = NodeSession.open(source.node().host(), source.node().port(), config.clusterToken())) {
                     shards[idx] = peer.downloadChunk(source.hash());
                     have++;
                 } catch (IOException e) {
@@ -424,7 +424,7 @@ public class NodeServer {
                 }
                 return; // never spread a corrupt copy
             }
-            try (NodeSession target = NodeSession.open(task.target().host(), task.target().port())) {
+            try (NodeSession target = NodeSession.open(task.target().host(), task.target().port(), config.clusterToken())) {
                 target.uploadChunk(task.hash(), bytes);
             }
         } catch (IOException | RuntimeException e) {

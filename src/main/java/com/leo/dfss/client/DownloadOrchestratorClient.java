@@ -237,7 +237,7 @@ public class DownloadOrchestratorClient {
             try {
                 NodeSession session = sessions.get(node);
                 if (session == null) {
-                    session = NodeSession.open(node.host(), node.port());
+                    session = NodeSession.open(node.host(), node.port(), config.clusterToken());
                     sessions.put(node, session);
                 }
                 return session.downloadChunk(placement.hash());

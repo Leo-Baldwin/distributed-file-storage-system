@@ -18,10 +18,25 @@ import java.util.Objects;
  * @param taskTtlMs          how long a node may hold a task before it must discard it. A second
  *                           DELETE for the same chunk is only issued after twice this, so two
  *                           deletes can never both be live.
+ * @param clusterToken       secret every peer must prove it holds; null disables authentication
+ *                           (explicitly insecure setups only)
  */
 public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
                                 long heartbeatTimeoutMs, long sweepIntervalMs,
-                                long lostAfterMs, long repairIntervalMs, long taskTtlMs) {
+                                long lostAfterMs, long repairIntervalMs, long taskTtlMs,
+                                com.leo.dfss.crypto.ClusterToken clusterToken) {
+
+    /** Without authentication. */
+    public CoordinatorConfig(int port, Path dataDir, int replicationFactor, long heartbeatTimeoutMs,
+                             long sweepIntervalMs, long lostAfterMs, long repairIntervalMs, long taskTtlMs) {
+        this(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs, lostAfterMs, repairIntervalMs,
+                taskTtlMs, null);
+    }
+
+    public CoordinatorConfig withClusterToken(com.leo.dfss.crypto.ClusterToken token) {
+        return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
+                lostAfterMs, repairIntervalMs, taskTtlMs, token);
+    }
 
     public static final int DEFAULT_PORT = 9000;
     public static final Path DEFAULT_DATA_DIR = Path.of("coordinator-data");

@@ -31,6 +31,7 @@ import java.util.concurrent.Callable;
         description = "Distributed, replicated file storage.",
         subcommands = {
                 Dfs.Init.class,
+                Dfs.ClusterTokenCmd.class,
                 Dfs.Coordinator.class,
                 Dfs.Node.class,
                 Dfs.Put.class,
@@ -99,6 +100,13 @@ public final class Dfs {
                 defaultValue = "${env:DFS_REPLICATION_FACTOR:-3}")
         int replicationFactor;
 
+        @Option(names = "--cluster-token-file", description = "Cluster token (env DFS_CLUSTER_TOKEN_FILE).",
+                defaultValue = "${env:DFS_CLUSTER_TOKEN_FILE}")
+        Path clusterTokenFile;
+
+        @Option(names = "--insecure-no-auth", description = "Accept connections without a cluster token. Unsafe.")
+        boolean insecure;
+
         @Option(names = "--lost-after-minutes",
                 description = "How long a node may be down before its copies are recreated elsewhere "
                         + "(env DFS_LOST_AFTER_MINUTES, default ${DEFAULT-VALUE}).",
@@ -106,13 +114,14 @@ public final class Dfs {
         long lostAfterMinutes;
 
         @Override
-        public Integer call() {
+        public Integer call() throws Exception {
             new CoordinatorServer(new CoordinatorConfig(port, dataDir, replicationFactor,
                     CoordinatorConfig.DEFAULT_HEARTBEAT_TIMEOUT_MS,
                     CoordinatorConfig.DEFAULT_SWEEP_INTERVAL_MS,
                     lostAfterMinutes * 60_000,
                     CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS,
-                    CoordinatorConfig.DEFAULT_TASK_TTL_MS)).start();
+                    CoordinatorConfig.DEFAULT_TASK_TTL_MS,
+                    serverToken(clusterTokenFile, insecure))).start();
             return 0;
         }
     }
@@ -146,6 +155,13 @@ public final class Dfs {
                 defaultValue = "${env:DFS_FAILURE_DOMAIN}")
         String failureDomain;
 
+        @Option(names = "--cluster-token-file", description = "Cluster token (env DFS_CLUSTER_TOKEN_FILE).",
+                defaultValue = "${env:DFS_CLUSTER_TOKEN_FILE}")
+        Path clusterTokenFile;
+
+        @Option(names = "--insecure-no-auth", description = "Accept connections without a cluster token. Unsafe.")
+        boolean insecure;
+
         @Option(names = "--quota-gb",
                 description = "Most chunk data to store on this node, in GB; 0 = limited only by the disk "
                         + "(env DFS_QUOTA_GB, default ${DEFAULT-VALUE}).",
@@ -159,11 +175,12 @@ public final class Dfs {
         double scrubIntervalHours;
 
         @Override
-        public Integer call() {
+        public Integer call() throws Exception {
             CoordinatorAddress c = new CoordinatorAddress(coordinator);
             new NodeServer(new NodeConfig(port, dataDir, advertiseHost, c.host, c.port, failureDomain,
                     NodeConfig.DEFAULT_HEARTBEAT_INTERVAL_MS, (long) (scrubIntervalHours * 3_600_000),
-                    NodeConfig.DEFAULT_SCRUB_BYTES_PER_SECOND, (long) (quotaGb * 1_000_000_000L))).start();
+                    NodeConfig.DEFAULT_SCRUB_BYTES_PER_SECOND, (long) (quotaGb * 1_000_000_000L),
+                    serverToken(clusterTokenFile, insecure))).start();
             return 0;
         }
     }
@@ -247,8 +264,43 @@ public final class Dfs {
         }
     }
 
+    /** Loads the cluster token for a server, or refuses to run without one unless explicitly insecure. */
+    static com.leo.dfss.crypto.ClusterToken serverToken(Path tokenFile, boolean insecure) throws java.io.IOException {
+        if (tokenFile != null) {
+            return com.leo.dfss.crypto.ClusterToken.load(tokenFile);
+        }
+        if (insecure) {
+            System.err.println("WARNING: running without authentication; anyone who can reach this port can use it");
+            return null;
+        }
+        throw new IllegalStateException("No cluster token. Create one with 'dfs cluster-token --out FILE', copy it "
+                + "to every machine, and pass --cluster-token-file (or DFS_CLUSTER_TOKEN_FILE). "
+                + "To run without authentication anyway, pass --insecure-no-auth.");
+    }
+
+    @Command(name = "cluster-token", mixinStandardHelpOptions = true,
+            description = "Create the cluster token: the shared secret every machine in the cluster needs.")
+    static final class ClusterTokenCmd implements Callable<Integer> {
+
+        @Option(names = "--out", required = true, description = "File to write (never overwritten).")
+        Path out;
+
+        @Override
+        public Integer call() throws Exception {
+            com.leo.dfss.crypto.ClusterToken.generate().save(out);
+            System.err.println("Cluster token written to " + out.toAbsolutePath() + ". Copy it to every machine in the "
+                    + "cluster and keep it private: whoever has it can join the cluster (but can't read your data, "
+                    + "which needs your separate encryption key).");
+            return 0;
+        }
+    }
+
     /** Options shared by the client commands. */
     static class ClientOptions {
+        @Option(names = "--cluster-token-file", description = "Cluster token (env DFS_CLUSTER_TOKEN_FILE).",
+                defaultValue = "${env:DFS_CLUSTER_TOKEN_FILE}")
+        Path clusterTokenFile;
+
         @Option(names = "--coordinator", paramLabel = "HOST:PORT",
                 description = "Coordinator address (env DFS_COORDINATOR, default ${DEFAULT-VALUE}).",
                 defaultValue = "${env:DFS_COORDINATOR:-localhost:9000}")
@@ -273,9 +325,10 @@ public final class Dfs {
         boolean noEncryption;
 
         /** Client settings without keys (for commands that never touch file contents). */
-        ClientConfig toConfig() {
+        ClientConfig toConfig() throws java.io.IOException {
             CoordinatorAddress c = new CoordinatorAddress(coordinator);
-            return new ClientConfig(c.host, c.port, Math.multiplyExact(chunkSizeKib, 1024));
+            return new ClientConfig(c.host, c.port, Math.multiplyExact(chunkSizeKib, 1024), null,
+                    clusterTokenFile == null ? null : com.leo.dfss.crypto.ClusterToken.load(clusterTokenFile));
         }
 
         /** Client settings with the data keys unlocked, unless --no-encryption. */

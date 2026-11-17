@@ -37,17 +37,14 @@ public final class NodeSession implements AutoCloseable {
         this.writer = new TcpMessageWriter(socket.getOutputStream());
     }
 
-    /** Connects to a node and consumes its WELCOME message. */
-    public static NodeSession open(String host, int port) throws IOException {
+    /** Connects to a node and authenticates with the cluster token (null = no authentication). */
+    public static NodeSession open(String host, int port, com.leo.dfss.crypto.ClusterToken clusterToken) throws IOException {
         Socket socket = new Socket();
         try {
             socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
             socket.setSoTimeout(READ_TIMEOUT_MS);
             NodeSession session = new NodeSession(host + ":" + port, socket);
-            ReceivedMessage welcome = session.reader.read();
-            if (welcome == null || !"WELCOME".equals(welcome.getHeader().getType())) {
-                throw new IOException("Node " + session.label + " did not send WELCOME");
-            }
+            com.leo.dfss.transport.Handshake.client(session.reader, session.writer, clusterToken);
             return session;
         } catch (IOException e) {
             socket.close();

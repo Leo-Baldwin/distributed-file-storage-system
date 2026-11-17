@@ -19,6 +19,8 @@ import java.util.Objects;
  * @param scrubIntervalMs     pause between full background integrity scans (0 disables scrubbing)
  * @param scrubBytesPerSecond read-rate limit for scrubbing, so it never starves real traffic
  * @param quotaBytes          most chunk data this node may store (0 = limited only by the disk)
+ * @param clusterToken        secret proving membership, for every connection in and out;
+ *                            null disables authentication (explicitly insecure setups only)
  */
 public record NodeConfig(int port,
                          Path dataDir,
@@ -29,7 +31,21 @@ public record NodeConfig(int port,
                          long heartbeatIntervalMs,
                          long scrubIntervalMs,
                          long scrubBytesPerSecond,
-                         long quotaBytes) {
+                         long quotaBytes,
+                         com.leo.dfss.crypto.ClusterToken clusterToken) {
+
+    /** Without authentication. */
+    public NodeConfig(int port, Path dataDir, String advertiseHost, String coordinatorHost, int coordinatorPort,
+                      String failureDomain, long heartbeatIntervalMs, long scrubIntervalMs, long scrubBytesPerSecond,
+                      long quotaBytes) {
+        this(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, failureDomain, heartbeatIntervalMs,
+                scrubIntervalMs, scrubBytesPerSecond, quotaBytes, null);
+    }
+
+    public NodeConfig withClusterToken(com.leo.dfss.crypto.ClusterToken token) {
+        return new NodeConfig(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, failureDomain,
+                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes, token);
+    }
 
     public static final int DEFAULT_PORT = 9100;
     public static final long DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
@@ -60,7 +76,7 @@ public record NodeConfig(int port,
     /** Returns a copy with a different failure domain. */
     public NodeConfig withFailureDomain(String domain) {
         return new NodeConfig(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, domain,
-                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes);
+                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes, clusterToken);
     }
 
     private static String localHostName() {

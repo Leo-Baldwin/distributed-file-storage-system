@@ -34,6 +34,7 @@ public class NodeConnection extends Thread {
     private final ChunkStore chunkStore;
     private final Consumer<String> onChunkStored; // called with the hash of each newly stored chunk
     private final long quotaBytes;                // 0 = no quota
+    private final com.leo.dfss.crypto.ClusterToken clusterToken; // null = no authentication
 
     private volatile boolean running = true;
 
@@ -46,12 +47,13 @@ public class NodeConnection extends Thread {
      * @param onChunkStored called with the hash of every chunk newly written to disk
      */
     public NodeConnection(Socket socket, int connectionId, ChunkStore chunkStore, Consumer<String> onChunkStored,
-                          long quotaBytes) {
+                          long quotaBytes, com.leo.dfss.crypto.ClusterToken clusterToken) {
         this.socket = socket;
         this.connectionId = connectionId;
         this.chunkStore = chunkStore;
         this.onChunkStored = onChunkStored;
         this.quotaBytes = quotaBytes;
+        this.clusterToken = clusterToken;
     }
 
     @Override
@@ -62,7 +64,10 @@ public class NodeConnection extends Thread {
             TcpMessageWriter writer = new TcpMessageWriter(socket.getOutputStream());
 
             // Greet client with initial welcome message
-            writer.send(new Message("WELCOME", "Node connection " + connectionId + " configured."), null);
+            if (!com.leo.dfss.transport.Handshake.server(socket, reader, writer, clusterToken,
+                    "Node connection " + connectionId + " ready.")) {
+                return; // not a member of this cluster; the finally block closes the socket
+            }
 
             while (running) {
                 // Read the next framed protocol message from the client

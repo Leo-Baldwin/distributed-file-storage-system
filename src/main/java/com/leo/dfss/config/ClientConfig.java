@@ -14,8 +14,10 @@ import java.util.Objects;
  * @param chunkSizeBytes  size files are split into on upload
  * @param keys            data keys for client-side encryption; null uploads without encryption
  *                        (and can only download files that weren't encrypted)
+ * @param clusterToken    secret proving cluster membership; null only for insecure clusters
  */
-public record ClientConfig(String coordinatorHost, int coordinatorPort, int chunkSizeBytes, DataKeys keys) {
+public record ClientConfig(String coordinatorHost, int coordinatorPort, int chunkSizeBytes, DataKeys keys,
+                           com.leo.dfss.crypto.ClusterToken clusterToken) {
 
     public static final int DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024; // 4 MiB
 
@@ -33,7 +35,7 @@ public record ClientConfig(String coordinatorHost, int coordinatorPort, int chun
     }
 
     public ClientConfig(String coordinatorHost, int coordinatorPort, int chunkSizeBytes) {
-        this(coordinatorHost, coordinatorPort, chunkSizeBytes, null);
+        this(coordinatorHost, coordinatorPort, chunkSizeBytes, null, null);
     }
 
     public static ClientConfig defaults() {
@@ -41,15 +43,19 @@ public record ClientConfig(String coordinatorHost, int coordinatorPort, int chun
     }
 
     public static ClientConfig local(int coordinatorPort) {
-        return new ClientConfig("localhost", coordinatorPort, DEFAULT_CHUNK_SIZE_BYTES, null);
+        return new ClientConfig("localhost", coordinatorPort, DEFAULT_CHUNK_SIZE_BYTES, null, null);
     }
 
     public ClientConfig withChunkSize(int bytes) {
-        return new ClientConfig(coordinatorHost, coordinatorPort, bytes, keys);
+        return new ClientConfig(coordinatorHost, coordinatorPort, bytes, keys, clusterToken);
     }
 
     public ClientConfig withKeys(DataKeys dataKeys) {
-        return new ClientConfig(coordinatorHost, coordinatorPort, chunkSizeBytes, dataKeys);
+        return new ClientConfig(coordinatorHost, coordinatorPort, chunkSizeBytes, dataKeys, clusterToken);
+    }
+
+    public ClientConfig withClusterToken(com.leo.dfss.crypto.ClusterToken token) {
+        return new ClientConfig(coordinatorHost, coordinatorPort, chunkSizeBytes, keys, token);
     }
 
     @Override

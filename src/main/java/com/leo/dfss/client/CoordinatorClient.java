@@ -31,17 +31,14 @@ final class CoordinatorClient implements AutoCloseable {
         this.writer = new TcpMessageWriter(socket.getOutputStream());
     }
 
-    /** Connects and consumes the Coordinator's WELCOME message. */
+    /** Connects and authenticates (WELCOME / AUTH / AUTH_OK). */
     static CoordinatorClient connect(ClientConfig config) throws IOException {
         Socket socket = new Socket();
         try {
             socket.connect(new InetSocketAddress(config.coordinatorHost(), config.coordinatorPort()), CONNECT_TIMEOUT_MS);
             socket.setSoTimeout(READ_TIMEOUT_MS);
             CoordinatorClient client = new CoordinatorClient(socket);
-            ReceivedMessage welcome = client.reader.read();
-            if (welcome == null || !"WELCOME".equals(welcome.getHeader().getType())) {
-                throw new IOException("Coordinator did not send WELCOME");
-            }
+            com.leo.dfss.transport.Handshake.client(client.reader, client.writer, config.clusterToken());
             return client;
         } catch (IOException e) {
             socket.close();
