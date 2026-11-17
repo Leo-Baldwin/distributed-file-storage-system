@@ -96,7 +96,7 @@ final class TestCluster implements AutoCloseable {
     /** Fast timings so failures are noticed and repaired within a second or two. */
     private CoordinatorServer startCoordinator(int port) throws Exception {
         CoordinatorConfig config = new CoordinatorConfig(port, baseDir.resolve("coordinator"),
-                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100);
+                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500);
         CoordinatorServer coordinator = new CoordinatorServer(config);
         startDaemon("IT-Coordinator", coordinator::start);
         coordinator.awaitReady(5, TimeUnit.SECONDS);

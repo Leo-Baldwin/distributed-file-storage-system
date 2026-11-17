@@ -112,9 +112,11 @@ The JSON header contains a `type` field (message discriminator), a `data` field 
 | `NODE_REGISTER` | Node → Coordinator | Register a storage node |
 | `NODE_REGISTER_ACK` | Coordinator → Node | Confirm registration |
 | `NODE_HEARTBEAT` | Node → Coordinator | Periodic liveness signal |
-| `NODE_HEARTBEAT_ACK` | Coordinator → Node | Acknowledge heartbeat |
+| `NODE_HEARTBEAT_ACK` | Coordinator → Node | Acknowledge heartbeat, carrying any tasks for the Node (`REPLICATE` a chunk to another Node, or `DELETE` a surplus copy) |
 | `NODE_CHUNKS_ADDED` | Node → Coordinator | Chunks this Node holds (body: hashes); full inventory after registering, then new chunks |
+| `NODE_CHUNKS_REMOVED` | Node → Coordinator | Chunks this Node no longer holds (body: hashes), e.g. deleted by scrubbing |
 | `NODE_CHUNKS_ACK` | Coordinator → Node | Acknowledge a chunk report |
+| `STATUS_REQUEST` / `STATUS_RESPONSE` | Client ↔ Coordinator | Hosts and replication health, for `dfs status` |
 
 ---
 
@@ -126,9 +128,29 @@ The system implements **client-driven synchronous replication**:
   - **never two in the same failure domain**, because copies on one machine fail together
   - the Node with the most free space within each domain
   - the domains with the most free space first
-- If there are fewer domains than the replication factor, the file gets fewer copies and the client prints a warning.
+- Each file can ask for its own number of copies (`dfs put --copies N`); otherwise the cluster's replication factor applies. A chunk shared by several files keeps the highest count any of them asks for.
+- If there are fewer domains than a file needs, it starts with fewer copies and the client prints a warning. The rest are added automatically when more hosts join.
 - During upload, the client sends each chunk to **all** targets and requires an OK ACK from every Node before proceeding (strict acknowledgement policy).
 - The Coordinator tracks replication **per chunk**, from what Nodes report, not per file. Downloads use any Node holding a chunk and fail over transparently.
+
+### The Replication Engine (self-healing)
+
+After upload, the Coordinator's replication engine keeps every chunk at its required number of copies by itself. Every few seconds it runs four steps, in priority order:
+
+1. **Settle.** A copy task is done once the target Node reports holding the chunk, and a delete once the Node stops reporting it. Anything older than 60 s is abandoned and retried.
+2. **Repair.** Chunks with fewer copies than required get a new copy, most endangered first. A Node holding the chunk pushes it directly to a Node in a failure domain that doesn't have one yet, so data never passes through the Coordinator. If no such domain exists, the chunk waits, rather than ever doubling up on one machine.
+3. **Remove surplus.** Chunks with more copies than required, for example after a lost host comes back, lose one copy: from a domain holding two if there is one, otherwise from the fullest Node. This only happens when every holder is `UP`, so a copy is never removed on the strength of one that might not come back.
+4. **Rebalance,** only when nothing else is in flight. If the fullest Node is more than 10 percentage points fuller than the emptiest, a few of its chunks are copied to the emptiest, and step 3 then removes the old copies. Copy first, delete after, so a chunk never drops below its count mid-move.
+
+The Coordinator hands out this work in its replies to Node heartbeats, so it never needs to open connections to Nodes. Work is rate-limited per Node and overall.
+
+**Lost hosts and the grace period.** A Node that stops sending heartbeats is `DOWN` after 15 s, but its copies keep counting until it has been down for `--lost-after-minutes` (default 10). Only then is it `LOST` and its copies recreated elsewhere, so a reboot or a brief network blip doesn't trigger a flood of copying. If a lost Node later returns, its now-surplus copies are cleaned up.
+
+**Scrubbing.** Every Node re-verifies all its chunks against their hashes in the background: every 6 hours by default, at most 20 MiB/s. Corrupt copies (bit rot, a failing disk) are deleted and reported, and the repair loop restores them from a healthy copy. A Node also verifies a chunk before pushing it to another Node, so corruption is never spread.
+
+**Quotas.** `dfs node --quota-gb N` caps how much data a Node stores, so the cluster never fills a disk you also use for other things. A Node at its quota refuses new chunks, and placement and rebalancing use the quota to judge how full each Node is.
+
+**Watching it.** `dfs status` lists every host (`UP`, `DOWN` or `LOST`, with its chunk count and free space), counts chunks as healthy, under-replicated or unavailable, and shows repairs, rebalancing moves and surplus copies removed. It exits with code 2 if any chunk has no readable copy, so scripts can alert on it.
 
 ### On-Disk Storage Layout
 
@@ -148,11 +170,13 @@ Chunks are written to a temporary file and renamed into place, so a crash never 
 ```
 src/main/java/com/leo/dfss/
 ├── cli/
-│   └── Dfs.java                           # The `dfs` command (coordinator | node | put | get)
+│   └── Dfs.java                           # The `dfs` command (coordinator | node | put | get | status)
 ├── client/
 │   ├── UploadOrchestratorClient.java      # Client-side upload orchestration
 │   ├── DownloadOrchestratorClient.java    # Client-side download orchestration
-│   └── NodeSession.java                   # One reusable connection to a Node
+│   ├── CoordinatorClient.java             # One request/response connection to the Coordinator
+│   ├── StatusClient.java                  # Fetches cluster status
+│   └── NodeSession.java                   # One reusable connection to a Node (also used Node-to-Node)
 ├── common/
 │   └── ChunkHashes.java                   # SHA-256 chunk addresses and binary hash lists
 ├── config/
@@ -163,8 +187,9 @@ src/main/java/com/leo/dfss/
 │   ├── CoordinatorServer.java             # Central control-plane server
 │   ├── CoordinatorConnection.java         # Per-connection protocol handler
 │   ├── ChunkLocations.java                # Which node holds which chunk (from node reports)
-│   ├── FileMetadata.java                  # File record and lifecycle
-│   └── NodeInfo.java                      # Node health/status record
+│   ├── FileMetadata.java                  # File record, lifecycle and copy count
+│   ├── NodeInfo.java                      # Node health/status record (UP / DOWN / LOST)
+│   └── RepairPlanner.java                 # The replication engine: repair, surplus removal, rebalancing
 ├── meta/
 │   └── MetadataStore.java                 # SQLite persistence for files, chunk lists, nodes
 ├── node/
@@ -188,6 +213,9 @@ src/main/java/com/leo/dfss/
 │   ├── NodeHeartbeat.java                 # Node heartbeat message
 │   ├── NodeHeartbeatAck.java              # Heartbeat acknowledgement
 │   ├── NodeChunksAdded.java               # Node chunk inventory report
+│   ├── NodeChunksRemoved.java             # Node reports chunks it no longer holds
+│   ├── NodeTask.java                      # REPLICATE / DELETE work handed to a Node
+│   ├── StatusResponse.java                # Cluster status for `dfs status`
 │   ├── NodeEndpoint.java                  # Where a node can be reached
 │   └── ChunkPlacements.java               # Binary per-chunk holder lists
 └── transport/
@@ -201,8 +229,10 @@ src/test/java/com/leo/dfss/
 ├── common/
 │   └── ChunkHashesTest.java               # Hashing (known vector) and hash list packing
 ├── coordinator/
+│   ├── CommitTest.java                    # A file is never COMPLETE unless every chunk is held
 │   ├── FileMetadataTest.java              # Chunk count calculation
-│   └── PlacementTest.java                 # Failure-domain and free-space aware placement
+│   ├── PlacementTest.java                 # Failure-domain and free-space aware placement
+│   └── SurplusRemovalTest.java            # Safety rules for removing extra copies
 ├── meta/
 │   └── MetadataStoreTest.java             # Metadata survives reopening; commit-once
 ├── node/
@@ -211,11 +241,14 @@ src/test/java/com/leo/dfss/
 │   └── ChunkPlacementsTest.java           # Placement encoding
 ├── transport/
 │   └── TcpMessageReaderTest.java          # Framing and message size limits
+├── testsupport/
+│   └── HangDumpExtension.java             # Thread dump if any test runs over 20 s
 └── integration/
     ├── TestCluster.java                   # Starts a Coordinator + N Nodes on free ports
     ├── UploadDownloadRoundTripTest.java   # End-to-end uploads, downloads and failover
     ├── ContentAddressingTest.java         # Dedup, corrupted copies, Coordinator restart, empty files
     ├── NodeLifecycleTest.java             # Node IDs, registration and re-registration
+    ├── ReplicationEngineTest.java         # Self-healing, scrubbing, rebalancing, quotas
     └── DfsCliTest.java                    # The `dfs` command end to end
 ```
 
@@ -266,6 +299,11 @@ java -jar target/dfs.jar put path/to/file.txt
 java -jar target/dfs.jar get <fileId> -o output/
 ```
 
+**5. Check the cluster's health:**
+```bash
+java -jar target/dfs.jar status
+```
+
 Run `java -jar target/dfs.jar <command> --help` for all options.
 
 ---
@@ -288,7 +326,21 @@ The test suite includes:
 - **UploadDownloadRoundTripTest**: round trips for a 120 KB file split into many chunks and a 50 MiB file; a download after two of three Nodes are stopped; a clear error with no Nodes.
 - **ContentAddressingTest**: identical data is stored once; corrupted copies are detected and a good copy is used; files survive a Coordinator restart (state rebuilt from SQLite plus node reports); empty files round trip.
 - **NodeLifecycleTest**: Node IDs survive restarts, Nodes register their real port and failure domain, and Nodes come back `UP` after a Coordinator restart.
-- **DfsCliTest**: `dfs put` and `dfs get` end to end, and non-zero exit codes on bad input.
+- **CommitTest**: commits are refused while any chunk is unheld; reports from a stale registration are rejected.
+- **ReplicationEngineTest**:
+  - a lost host's copies are recreated, including after two hosts are lost one after another
+  - a new host receives copies that couldn't be placed before
+  - a corrupt copy found by scrubbing is replaced
+  - per-file copy counts are respected
+  - a brief outage within the grace period triggers no repairs
+  - repairs never put two copies on one machine
+  - a returning host's surplus copies are removed
+  - a new empty host takes over data until storage is balanced
+  - a Node at its quota refuses data
+- **SurplusRemovalTest**: extra copies are removed from a duplicated domain first, otherwise from the fullest Node, and never while any holder is down.
+- **DfsCliTest**: `dfs put`, `dfs get` and `dfs status` end to end, and non-zero exit codes on bad input.
+
+Key behaviours are **mutation-checked**: each was deliberately broken to confirm a test fails. For example, disabling repairs, the grace period, surplus-removal safety, rebalancing, quotas or failure-domain rules each makes the suite fail.
 
 ---
 
@@ -300,19 +352,26 @@ Every setting can be passed as a flag or as an environment variable. A flag wins
 |---|---|---|---|
 | Coordinator listen port | `coordinator --port` | `DFS_PORT` | `9000` |
 | Coordinator data directory | `coordinator --data-dir` | `DFS_DATA_DIR` | `coordinator-data` |
-| Replication factor | `coordinator --replication-factor` | `DFS_REPLICATION_FACTOR` | `3` |
+| Default copies per file | `coordinator --replication-factor` | `DFS_REPLICATION_FACTOR` | `3` |
+| Grace period before a down host is lost | `coordinator --lost-after-minutes` | `DFS_LOST_AFTER_MINUTES` | `10` |
 | Node listen port | `node --port` | `DFS_PORT` | `9100` |
 | Node data directory | `node --data-dir` | `DFS_DATA_DIR` | `node-data` |
 | Coordinator address | `--coordinator` (node, put, get) | `DFS_COORDINATOR` | `localhost:9000` |
 | Address clients use to reach a node | `node --advertise-host` | `DFS_ADVERTISE_HOST` | the address the node connects from |
 | Failure domain | `node --failure-domain` | `DFS_FAILURE_DOMAIN` | the machine's host name |
+| Storage quota | `node --quota-gb` | `DFS_QUOTA_GB` | `0` (the whole disk) |
+| Hours between integrity scans | `node --scrub-interval-hours` | `DFS_SCRUB_INTERVAL_HOURS` | `6` (`0` disables) |
 | Upload chunk size | `put --chunk-size-kib` | `DFS_CHUNK_SIZE_KIB` | `4096` (4 MiB) |
+| Copies of an uploaded file | `put --copies` | | the cluster default |
 
 Fixed limits:
 
 | Limit | Value |
 |---|---|
 | Heartbeat interval / timeout / sweep | 5 s / 15 s / 5 s |
+| Replication engine cycle / task timeout | 5 s / 60 s |
+| Rebalancing threshold | 10 percentage points |
+| Scrub read rate | 20 MiB/s |
 | Maximum message header | 64 KiB |
 | Maximum message body (and so chunk size) | 16 MiB |
 
@@ -324,7 +383,8 @@ Fixed limits:
 
 - **Single Coordinator** — The Coordinator's metadata survives restarts, but it lives on one host. If that host's disk is lost, the chunks on the Nodes can't be reassembled into files. Replicating the metadata across hosts is planned (Phases 4–5).
 - **No encryption** — Data is transmitted and stored in plaintext. No authentication or access control is implemented.
-- **No self-healing** — If a Node is lost, its copies aren't recreated elsewhere. Corruption is caught when a chunk is read, but nothing scans for it in the background yet (Phase 3).
+- **Full copies only** — Redundancy uses full copies. Erasure coding, which gives the same protection for much less storage, is next on the roadmap.
+- **Unreferenced chunks aren't reclaimed** — Chunks from abandoned uploads stay on disk until garbage collection arrives (Phase 6).
 - **Sequential chunk downloads** — Chunks are downloaded one at a time rather than in parallel across replicas.
 
 ### Roadmap

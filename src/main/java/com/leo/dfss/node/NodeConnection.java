@@ -137,10 +137,15 @@ public class NodeConnection extends Thread {
             return;
         }
 
-        // Respect the node's storage quota (a chunk already held costs nothing)
-        if (quotaBytes > 0 && !chunkStore.has(hash) && chunkStore.usedBytes() + body.length > quotaBytes) {
-            sendUploadAck(writer, hash, "ERROR", "Node is full (quota " + quotaBytes + " bytes)");
-            return;
+        // Respect the node's storage quota (a chunk already held costs nothing). The space is
+        // reserved atomically so concurrent uploads can't together overshoot it.
+        boolean reserved = false;
+        if (quotaBytes > 0 && !chunkStore.has(hash)) {
+            if (!chunkStore.tryReserve(body.length, quotaBytes)) {
+                sendUploadAck(writer, hash, "ERROR", "Node is full (quota " + quotaBytes + " bytes)");
+                return;
+            }
+            reserved = true;
         }
 
         try {
@@ -153,6 +158,10 @@ public class NodeConnection extends Thread {
         } catch (IOException e) {
             sendUploadAck(writer, hash, "ERROR", "Failed to write chunk");
             return;
+        } finally {
+            if (reserved) {
+                chunkStore.release(body.length);
+            }
         }
 
         sendUploadAck(writer, hash, "OK", "Stored");

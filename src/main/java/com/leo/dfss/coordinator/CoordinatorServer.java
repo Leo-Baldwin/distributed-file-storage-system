@@ -59,6 +59,13 @@ public class CoordinatorServer {
     // Node registry: nodeId -> NodeInfo (restored from the store at startup, all DOWN until they register)
     private final Map<String, NodeInfo> nodes = new ConcurrentHashMap<>();
 
+    private final ScheduledExecutorService repairLoop =
+            Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "CoordinatorRepairLoop");
+                t.setDaemon(true);
+                return t;
+            });
+
     private final ScheduledExecutorService sweeper =
             Executors.newSingleThreadScheduledExecutor(r -> {
                 Thread t = new Thread(r, "CoordinatorSweeper");
@@ -89,7 +96,7 @@ public class CoordinatorServer {
                     n.failureDomain(), n.freeBytes(), n.lastSeenEpochMs()));
         }
         requiredCopies.putAll(store.loadRequiredCopies());
-        repairPlanner = new RepairPlanner(this, config.lostAfterMs());
+        repairPlanner = new RepairPlanner(this, config.lostAfterMs(), config.taskTtlMs());
     }
 
     public static void main(String[] args) {
@@ -139,6 +146,7 @@ public class CoordinatorServer {
             }
         } finally {
             sweeper.shutdownNow();
+            repairLoop.shutdownNow();
             shutdownAllConnections();
             store.close();
             stopped.countDown();
@@ -219,12 +227,13 @@ public class CoordinatorServer {
     }
 
     /**
-     * Runs the self-healing loop on the sweeper thread. Copies on nodes restored from disk (DOWN
-     * until they re-register) still count until they are lost, so a Coordinator restart doesn't
-     * trigger a flood of repairs.
+     * Runs the replication engine on its own thread (so heavy planning never delays the
+     * heartbeat sweeper). After a Coordinator restart it holds off until every remembered node has
+     * re-sent its inventory or been declared lost, so missing-but-unreported copies aren't
+     * "repaired" and then removed again.
      */
     private void startRepairLoop() {
-        sweeper.scheduleWithFixedDelay(() -> {
+        repairLoop.scheduleWithFixedDelay(() -> {
             try {
                 repairPlanner.runCycle(System.currentTimeMillis());
             } catch (RuntimeException e) {
@@ -406,8 +415,15 @@ public class CoordinatorServer {
      *
      * @return the new session ID, or null if the fields are invalid
      */
+    public String registerNode(String nodeId, String host, int port, long capacityBytes, String failureDomain) {
+        return registerNode(nodeId, host, port, capacityBytes, -1, failureDomain);
+    }
+
+    /**
+     * @param freeBytes free space the node reported at registration (negative if unknown)
+     */
     public synchronized String registerNode(String nodeId, String host, int port, long capacityBytes,
-                                            String failureDomain) {
+                                            long freeBytes, String failureDomain) {
         long now = System.currentTimeMillis();
 
         if (nodeId == null || nodeId.isBlank()) return null;
@@ -425,7 +441,7 @@ public class CoordinatorServer {
 
         String domain = (failureDomain == null || failureDomain.isBlank()) ? nodeId : failureDomain;
         String sessionId = UUID.randomUUID().toString();
-        NodeInfo node = new NodeInfo(nodeId, host, port, capacityBytes, domain, sessionId, now);
+        NodeInfo node = new NodeInfo(nodeId, host, port, capacityBytes, domain, sessionId, freeBytes, now);
         locations.clearNode(nodeId);
         nodes.put(nodeId, node);
         persist(node);
@@ -457,11 +473,39 @@ public class CoordinatorServer {
      * @return false if the node is unknown or the session is stale (it must register again)
      */
     public boolean chunksAdded(String nodeId, String sessionId, List<String> hashes) {
+        return chunksAdded(nodeId, sessionId, hashes, false);
+    }
+
+    /**
+     * @param inventoryComplete true on the last batch of the node's full inventory
+     */
+    public boolean chunksAdded(String nodeId, String sessionId, List<String> hashes, boolean inventoryComplete) {
         NodeInfo node = nodes.get(nodeId);
         if (node == null || !node.isSession(sessionId)) {
             return false;
         }
         locations.add(nodeId, hashes);
+        if (inventoryComplete) {
+            node.markInventoryComplete();
+        }
+        return true;
+    }
+
+    /**
+     * @return true when the Coordinator knows where every chunk is: every UP node has sent its
+     * full inventory, and every node remembered from a previous run has either re-registered or
+     * been declared lost. Until then, missing locations may just be unreported ones, so the
+     * replication engine must not act on them.
+     */
+    boolean hasCompleteView(long now) {
+        for (NodeInfo n : nodes.values()) {
+            if (n.getStatus() == NodeInfo.Status.UP && !n.isInventoryComplete()) {
+                return false;
+            }
+            if (n.getSessionId() == null && !n.isLost(now, config.lostAfterMs())) {
+                return false; // restored from disk, not seen since: its copies are unknown
+            }
+        }
         return true;
     }
 

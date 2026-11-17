@@ -55,6 +55,27 @@ class PlacementTest {
     }
 
     @Test
+    void aFullNode_isNeverChosen_andZeroFreeIsBelieved() {
+        CoordinatorServer c = coordinator();
+        node(c, "roomy", "d1", 500);
+        node(c, "full", "d2", 1000);
+        String s = c.getNodes().get("full").getSessionId();
+        assertTrue(c.handleHeartbeat("full", s, System.currentTimeMillis(), 0)); // at its quota
+
+        assertEquals(List.of("roomy"), c.selectPlacement(3).stream().map(NodeInfo::getNodeId).toList());
+        c.shutdown();
+    }
+
+    @Test
+    void freeSpaceReportedAtRegistration_isUsedStraightAway() {
+        CoordinatorServer c = coordinator();
+        c.registerNode("a", "127.0.0.1", 9101, 1000, 0, "d1"); // registers already full
+        assertEquals(0, c.getNodes().get("a").getFreeBytes());
+        assertEquals(List.of(), c.selectPlacement(1));
+        c.shutdown();
+    }
+
+    @Test
     void downNodesAreNotChosen() {
         CoordinatorServer c = coordinator();
         node(c, "up", "d1", 10);

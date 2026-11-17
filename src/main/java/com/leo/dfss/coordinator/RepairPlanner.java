@@ -45,6 +45,8 @@ public final class RepairPlanner {
     static final double REBALANCE_THRESHOLD = 0.10; // fill-ratio gap (10 percentage points)
     static final int MAX_MOVES_PER_CYCLE = 4;
 
+
+
     /** A summary of replication health, for {@code dfs status}. */
     public record Health(int chunks, int healthy, int underReplicated, int unavailable,
                          int tasksInFlight, long repairsCompleted, long movesCompleted,
@@ -53,7 +55,8 @@ public final class RepairPlanner {
 
     private enum Kind { REPAIR, MOVE, DELETE }
 
-    private record InFlight(Kind kind, String nodeId, long deadlineEpochMs) {
+    /** @param nodeSession for DELETE, the victim's registration session when the task was issued */
+    private record InFlight(Kind kind, String nodeId, long deadlineEpochMs, String nodeSession) {
     }
 
     /** Per-chunk view used while planning. */
@@ -64,21 +67,42 @@ public final class RepairPlanner {
     private final CoordinatorServer coordinator;
     private final long lostAfterMs;
 
+    // Nodes discard tasks they couldn't start within taskTtlMs of receiving them
+    private final long taskTtlMs;
+
+    // After issuing a DELETE for a chunk, no other DELETE for it is issued for this long, whatever
+    // happens meanwhile (timeouts, re-registrations, Coordinator restarts). Twice the task TTL
+    // leaves ample room for heartbeat delivery, so at most one DELETE per chunk is ever
+    // executable: the engine can't delete two copies on the strength of each other.
+    private final long deleteCooldownMs;
+
     private final Map<String, InFlight> inFlight = new HashMap<>();
-    private final Map<String, Deque<NodeTask>> queued = new HashMap<>();
+    private final Map<String, Deque<NodeTask>> queued = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Long> deleteCooldownUntil = new HashMap<>();
+    // DELETEs issued by a previous Coordinator run may still be executable; issue none until they expire
+    private final long noDeletesBeforeEpochMs;
     private long repairsCompleted;
     private long movesCompleted;
     private long surplusRemoved;
     private long abandoned;
 
-    RepairPlanner(CoordinatorServer coordinator, long lostAfterMs) {
+    RepairPlanner(CoordinatorServer coordinator, long lostAfterMs, long taskTtlMs) {
         this.coordinator = coordinator;
         this.lostAfterMs = lostAfterMs;
+        this.taskTtlMs = taskTtlMs;
+        this.deleteCooldownMs = 2 * taskTtlMs;
+        this.noDeletesBeforeEpochMs = System.currentTimeMillis() + deleteCooldownMs;
     }
 
     synchronized void runCycle(long now) {
         settleInFlight(now);
         dropTasksForUnavailableNodes();
+
+        // With an incomplete picture, a chunk may look short of copies only because a node hasn't
+        // finished reporting what it holds; acting on that would copy and then delete for nothing
+        if (!coordinator.hasCompleteView(now)) {
+            return;
+        }
 
         List<ChunkState> states = chunkStates(now);
         Map<String, Integer> newTasksPerNode = new HashMap<>();
@@ -90,13 +114,17 @@ public final class RepairPlanner {
         }
     }
 
-    /** @return the tasks waiting for {@code nodeId}, removing them from its queue */
-    synchronized List<NodeTask> drainTasks(String nodeId) {
+    /**
+     * @return the tasks waiting for {@code nodeId}, removing them from its queue. Not synchronised
+     * with planning, so a heartbeat never waits for a planning cycle to finish.
+     */
+    List<NodeTask> drainTasks(String nodeId) {
         Deque<NodeTask> tasks = queued.remove(nodeId);
         return tasks == null ? List.of() : new ArrayList<>(tasks);
     }
 
-    synchronized Health health(long now) {
+    /** Computed outside the planner's lock, so {@code dfs status} never stalls planning or heartbeats. */
+    Health health(long now) {
         int healthy = 0, under = 0, unavailable = 0;
         List<ChunkState> states = chunkStates(now);
         for (ChunkState s : states) {
@@ -104,8 +132,10 @@ public final class RepairPlanner {
             else if (s.counted() < s.required()) under++;
             else healthy++;
         }
-        return new Health(states.size(), healthy, under, unavailable, inFlight.size(),
-                repairsCompleted, movesCompleted, surplusRemoved, abandoned);
+        synchronized (this) {
+            return new Health(states.size(), healthy, under, unavailable, inFlight.size(),
+                    repairsCompleted, movesCompleted, surplusRemoved, abandoned);
+        }
     }
 
     // ------------------------------------------------------------------ planning steps
@@ -137,23 +167,43 @@ public final class RepairPlanner {
     }
 
     private void scheduleSurplusRemoval(List<ChunkState> states, Map<String, Integer> newTasksPerNode, long now) {
+        if (now < noDeletesBeforeEpochMs) {
+            return;
+        }
+        deleteCooldownUntil.values().removeIf(until -> until <= now);
         for (ChunkState s : states) {
             if (inFlight.size() >= MAX_IN_FLIGHT) {
                 return;
             }
-            // Only remove when every holder is UP: never rely on a copy that might not come back
-            if (s.live().size() <= s.required() || s.live().size() != s.holderIds().size()
-                    || inFlight.containsKey(s.hash())) {
+            // Only remove when:
+            // - there are more live copies than required, AND the live copies already cover the
+            //   required number of distinct domains (never trade a same-machine copy away while
+            //   it's the only extra protection there is);
+            // - every holder is UP: never rely on a copy that might not come back;
+            // - no other operation, and no recent DELETE, is pending for this chunk.
+            if (s.live().size() <= s.required() || liveDomains(s) < s.required()
+                    || s.live().size() != s.holderIds().size()
+                    || inFlight.containsKey(s.hash()) || deleteCooldownUntil.containsKey(s.hash())) {
                 continue;
             }
             NodeInfo victim = surplusVictim(s.live());
             if (newTasksPerNode.getOrDefault(victim.getNodeId(), 0) >= MAX_NEW_TASKS_PER_NODE_PER_CYCLE) {
                 continue;
             }
-            queued.computeIfAbsent(victim.getNodeId(), k -> new ArrayDeque<>()).add(NodeTask.delete(s.hash()));
-            inFlight.put(s.hash(), new InFlight(Kind.DELETE, victim.getNodeId(), now + TASK_TIMEOUT_MS));
+            enqueue(victim.getNodeId(), NodeTask.delete(s.hash(), taskTtlMs));
+            inFlight.put(s.hash(), new InFlight(Kind.DELETE, victim.getNodeId(), now + TASK_TIMEOUT_MS,
+                    victim.getSessionId()));
+            deleteCooldownUntil.put(s.hash(), now + deleteCooldownMs);
             newTasksPerNode.merge(victim.getNodeId(), 1, Integer::sum);
         }
+    }
+
+    private static int liveDomains(ChunkState s) {
+        Set<String> domains = new HashSet<>();
+        for (NodeInfo n : s.live()) {
+            domains.add(n.getFailureDomain());
+        }
+        return domains.size();
     }
 
     /**
@@ -222,9 +272,18 @@ public final class RepairPlanner {
     private void replicate(Kind kind, String hash, NodeInfo source, NodeInfo target,
                            Map<String, Integer> newTasksPerNode, long now) {
         NodeEndpoint endpoint = new NodeEndpoint(target.getNodeId(), target.getHost(), target.getPort());
-        queued.computeIfAbsent(source.getNodeId(), k -> new ArrayDeque<>()).add(NodeTask.replicate(hash, endpoint));
-        inFlight.put(hash, new InFlight(kind, target.getNodeId(), now + TASK_TIMEOUT_MS));
+        enqueue(source.getNodeId(), NodeTask.replicate(hash, endpoint, taskTtlMs));
+        inFlight.put(hash, new InFlight(kind, target.getNodeId(), now + TASK_TIMEOUT_MS, null));
         newTasksPerNode.merge(source.getNodeId(), 1, Integer::sum);
+    }
+
+    /** Appends atomically, so a concurrent {@link #drainTasks} can't lose the task. */
+    private void enqueue(String nodeId, NodeTask task) {
+        queued.compute(nodeId, (k, q) -> {
+            Deque<NodeTask> deque = q == null ? new ArrayDeque<>() : q;
+            deque.add(task);
+            return deque;
+        });
     }
 
     private static NodeInfo leastBusy(List<NodeInfo> candidates, Map<String, Integer> newTasksPerNode) {
@@ -249,6 +308,16 @@ public final class RepairPlanner {
             Map.Entry<String, InFlight> e = it.next();
             InFlight f = e.getValue();
             boolean held = coordinator.getChunkLocations().nodesFor(e.getKey()).contains(f.nodeId());
+            if (f.kind() == Kind.DELETE) {
+                NodeInfo victim = coordinator.getNodes().get(f.nodeId());
+                if (victim == null || !java.util.Objects.equals(victim.getSessionId(), f.nodeSession())) {
+                    // The victim re-registered, so "not held" may just mean its inventory hasn't
+                    // arrived yet. Don't count it as done; the cooldown still blocks another DELETE.
+                    abandoned++;
+                    it.remove();
+                    continue;
+                }
+            }
             boolean done = f.kind() == Kind.DELETE ? !held : held;
             if (done) {
                 switch (f.kind()) {
@@ -286,19 +355,19 @@ public final class RepairPlanner {
             Set<String> holderIds = coordinator.getChunkLocations().nodesFor(e.getKey());
             List<NodeInfo> live = new ArrayList<>();
             Set<String> countedDomains = new HashSet<>();
-            int counted = 0;
             for (String id : holderIds) {
                 NodeInfo node = coordinator.getNodes().get(id);
                 if (node == null) continue;
                 if (node.copiesCount(now, lostAfterMs)) {
-                    counted++;
                     countedDomains.add(node.getFailureDomain());
                 }
                 if (node.getStatus() == NodeInfo.Status.UP) {
                     live.add(node);
                 }
             }
-            states.add(new ChunkState(e.getKey(), e.getValue(), counted, live, countedDomains, holderIds));
+            // Copies count per failure domain, not per node: two copies on one machine fail
+            // together, so they protect like one
+            states.add(new ChunkState(e.getKey(), e.getValue(), countedDomains.size(), live, countedDomains, holderIds));
         }
         return states;
     }

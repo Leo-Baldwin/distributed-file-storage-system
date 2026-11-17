@@ -248,6 +248,7 @@ public class NodeServer {
         request.setHost(config.advertiseHost()); // null: Coordinator uses the address we connect from
         request.setPort(serverSocket.getLocalPort());
         request.setCapacityBytes(diskSpace(true));
+        request.setFreeBytes(diskSpace(false));
         request.setFailureDomain(config.failureDomain());
 
         writer.send(new Message("NODE_REGISTER", gson.toJson(request)), null);
@@ -272,16 +273,20 @@ public class NodeServer {
      */
     private void sendFullInventory(TcpMessageReader reader, TcpMessageWriter writer) throws IOException {
         List<String> all = chunkStore.listHashes();
-        for (int from = 0; from < all.size(); from += INVENTORY_BATCH) {
-            sendChunksAdded(reader, writer, all.subList(from, Math.min(all.size(), from + INVENTORY_BATCH)));
-        }
+        int from = 0;
+        do { // at least one batch, even if empty, so the final one can carry inventoryComplete
+            int to = Math.min(all.size(), from + INVENTORY_BATCH);
+            sendChunkReport(reader, writer, "NODE_CHUNKS_ADDED",
+                    gson.toJson(new NodeChunksAdded(nodeId, sessionId, to == all.size())), all.subList(from, to));
+            from = to;
+        } while (from < all.size());
         System.out.println("Reported " + all.size() + " stored chunk(s) to the Coordinator");
     }
 
     /** Sends one NODE_CHUNKS_ADDED batch and requires an acknowledgement. */
     private void sendChunksAdded(TcpMessageReader reader, TcpMessageWriter writer, List<String> hashes)
             throws IOException {
-        sendChunkReport(reader, writer, "NODE_CHUNKS_ADDED", gson.toJson(new NodeChunksAdded(nodeId, sessionId)), hashes);
+        sendChunkReport(reader, writer, "NODE_CHUNKS_ADDED", gson.toJson(new NodeChunksAdded(nodeId, sessionId, false)), hashes);
     }
 
     private void sendChunkReport(TcpMessageReader reader, TcpMessageWriter writer, String type, String json,
@@ -314,14 +319,31 @@ public class NodeServer {
         }
         NodeHeartbeatAck hbAck = gson.fromJson(ack.getHeader().getData(), NodeHeartbeatAck.class);
         if (hbAck.tasks() != null) {
+            long receivedNanos = System.nanoTime();
             for (NodeTask task : hbAck.tasks()) {
-                repairWorkers.submit(() -> perform(task));
+                if (task == null || !ChunkHashes.isValid(task.hash())) {
+                    continue;
+                }
+                if (NodeTask.DELETE.equals(task.action())) {
+                    // Deletes are quick and safety-critical: do them now, never behind a queue of
+                    // slow copies, so they can't run long after the Coordinator stopped expecting them
+                    perform(task, receivedNanos);
+                } else {
+                    repairWorkers.submit(() -> perform(task, receivedNanos));
+                }
             }
         }
     }
 
-    private void perform(NodeTask task) {
-        if (task == null || !ChunkHashes.isValid(task.hash())) {
+    /**
+     * Carries out one task, unless it has waited longer than its time-to-live since it was
+     * received (then the Coordinator may already have given up on it and planned around it).
+     */
+    void perform(NodeTask task, long receivedNanos) {
+        long waitedMs = (System.nanoTime() - receivedNanos) / 1_000_000;
+        if (waitedMs > task.ttlMs()) {
+            System.out.println("Skipping expired " + task.action() + " of " + task.hash()
+                    + " (waited " + waitedMs + " ms)");
             return;
         }
         if (NodeTask.DELETE.equals(task.action())) {
@@ -344,10 +366,15 @@ public class NodeServer {
     private void replicate(NodeTask task) {
         try {
             byte[] bytes = chunkStore.get(task.hash());
-            if (bytes == null || !ChunkHashes.sha256Hex(bytes).equals(task.hash())) {
-                chunkStore.deleteIfCorrupt(task.hash());
-                unreportedRemovals.add(task.hash());
+            if (bytes == null) {
+                unreportedRemovals.add(task.hash()); // we don't have it after all
                 return;
+            }
+            if (!ChunkHashes.sha256Hex(bytes).equals(task.hash())) {
+                if (chunkStore.deleteIfCorrupt(task.hash())) {
+                    unreportedRemovals.add(task.hash());
+                }
+                return; // never spread a corrupt copy
             }
             try (NodeSession target = NodeSession.open(task.target().host(), task.target().port())) {
                 target.uploadChunk(task.hash(), bytes);
@@ -393,10 +420,15 @@ public class NodeServer {
             if (!running) {
                 break;
             }
-            if (chunkStore.deleteIfCorrupt(hash)) {
-                corrupt++;
-                unreportedRemovals.add(hash);
-                System.out.println("Scrub: chunk " + hash + " was corrupt; deleted and reported");
+            try {
+                if (chunkStore.deleteIfCorrupt(hash)) {
+                    corrupt++;
+                    unreportedRemovals.add(hash);
+                    System.out.println("Scrub: chunk " + hash + " was corrupt; deleted and reported");
+                }
+            } catch (IOException e) {
+                // Unreadable is not corrupt: leave it alone and try again on the next scan
+                System.out.println("Scrub: could not read chunk " + hash + " (" + e.getMessage() + "); skipped");
             }
             // Rate limit: sleep whenever we're ahead of the allowed read rate
             bytesThisWindow += chunkStore.sizeOf(hash);
@@ -420,17 +452,18 @@ public class NodeServer {
             }
             long left = Math.max(0, config.quotaBytes() - chunkStore.usedBytes());
             long disk = rawDiskSpace(false);
-            return disk > 0 ? Math.min(left, disk) : left;
+            return disk >= 0 ? Math.min(left, disk) : left;
         }
         return rawDiskSpace(total);
     }
 
+    /** @return the disk's total or usable space, or -1 if it can't be determined */
     private long rawDiskSpace(boolean total) {
         try {
             var store = Files.getFileStore(config.dataDir());
             return total ? store.getTotalSpace() : store.getUsableSpace();
         } catch (IOException e) {
-            return 0;
+            return -1; // unknown: the Coordinator keeps its previous value rather than assuming "full"
         }
     }
 

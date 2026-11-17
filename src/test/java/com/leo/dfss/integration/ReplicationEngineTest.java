@@ -215,6 +215,49 @@ class ReplicationEngineTest {
     }
 
     @Test
+    void rebalancing_neverDropsAChunkBelowItsCopyCount() throws Exception {
+        long quota = 10_000_000;
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 0);
+        NodeServer a = cluster.addNode("machine-a", quota);
+        NodeServer b = cluster.addNode("machine-b", quota);
+        cluster.awaitActiveNodes(2);
+        ClientConfig client = cluster.client().withChunkSize(256 * 1024);
+        Path input = randomFile("i.bin", 4_000_000, 12);
+        String fileId = new UploadOrchestratorClient(client).uploadFile(input, 2); // both machines 40% full
+
+        // Watch every chunk's live copy count throughout the rebalancing that follows
+        List<String> hashes = chunkHashesOf("i.bin", 256 * 1024);
+        java.util.concurrent.atomic.AtomicLong minCopies = new java.util.concurrent.atomic.AtomicLong(Long.MAX_VALUE);
+        java.util.concurrent.atomic.AtomicBoolean watching = new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread watcher = new Thread(() -> {
+            while (watching.get()) {
+                for (String h : hashes) {
+                    minCopies.accumulateAndGet(liveHolders(h), Math::min);
+                }
+                try { Thread.sleep(20); } catch (InterruptedException e) { return; }
+            }
+        });
+        watcher.start();
+
+        NodeServer c = cluster.addNode("machine-c", quota); // empty: should take a share
+        cluster.awaitActiveNodes(3);
+        try {
+            TestCluster.awaitTrue(() -> cluster.coordinator.health().movesCompleted() >= 3
+                            && cluster.coordinator.health().surplusRemoved() >= 3
+                            && cluster.coordinator.health().tasksInFlight() == 0,
+                    () -> "no rebalancing happened: " + cluster.coordinator.health());
+        } finally {
+            watching.set(false);
+            watcher.join();
+        }
+
+        assertEquals(2, minCopies.get(), "copy first, delete after: never fewer than 2 live copies");
+        assertTrue(cluster.coordinator.getChunkLocations().chunkCount(c.getNodeId()) > 0);
+        assertTrue(a.usedBytes() < 4_000_000 || b.usedBytes() < 4_000_000, "a full machine gave up some data");
+        assertArrayEquals(Files.readAllBytes(input), download(client, fileId));
+    }
+
+    @Test
     void aNodeAtItsQuota_refusesMoreData() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 0);
         cluster.addNode("tiny", 100_000);
@@ -314,11 +357,15 @@ class ReplicationEngineTest {
     }
 
     private List<String> chunkHashesOf(String fileName) throws IOException {
+        return chunkHashesOf(fileName, 64 * 1024);
+    }
+
+    private List<String> chunkHashesOf(String fileName, int chunkSize) throws IOException {
         byte[] data = Files.readAllBytes(tempDir.resolve(fileName));
         List<String> hashes = new java.util.ArrayList<>();
-        for (int off = 0; off < data.length; off += 64 * 1024) {
+        for (int off = 0; off < data.length; off += chunkSize) {
             hashes.add(com.leo.dfss.common.ChunkHashes.sha256Hex(
-                    java.util.Arrays.copyOfRange(data, off, Math.min(data.length, off + 64 * 1024))));
+                    java.util.Arrays.copyOfRange(data, off, Math.min(data.length, off + chunkSize))));
         }
         return hashes;
     }

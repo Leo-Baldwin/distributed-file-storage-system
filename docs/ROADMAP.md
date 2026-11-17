@@ -21,7 +21,7 @@ The dissertation version is preserved at the tag [`v1.0-dissertation`](https://g
 | 0 | Housekeeping: CI, tags | ✅ Done |
 | 1 | Hardening: limits, path safety, configuration, `dfs` CLI | ✅ Done |
 | 2 | Chunks named by hash, persistent metadata, placement | ✅ Done |
-| 3 | Replication engine and erasure coding | 🔜 Next |
+| 3 | Replication engine and erasure coding | 🔨 Engine done; erasure coding next |
 | 4 | Encryption and access control | Planned |
 | 5 | Decentralised coordinator (recovery, then Raft) | Planned |
 | 6 | Backup workflow | Planned |
@@ -48,7 +48,8 @@ This builds on the dissertation's replication: writes go to several copies, hear
   - Repairs are rate-limited so they don't saturate the network.
 - **Host loss:** hosts that stay down past a grace period are marked as lost and their copies are recreated elsewhere. A host that comes back has its surplus copies cleaned up.
 - **Rebalancing:** when a host joins or the cluster is unevenly filled, chunks gradually move towards balanced usage. The safety rule is copy first, delete after, so the copy count never drops.
-- **Per-path replication policy:** for example, `/critical` keeps 4 copies and `/bulk` keeps 2, with a cluster-wide default.
+- **Per-file replication policy** (`dfs put --copies N`), with a cluster-wide default. This becomes per-path policy once paths exist (Phase 6).
+- **Node quotas** (`dfs node --quota-gb`), so the cluster never fills a disk used for other things.
 - **Scrubbing:** nodes regularly re-hash stored chunks in the background. Corrupt copies are reported, deleted and repaired from a healthy copy.
 - **Visibility:** `dfs status` shows healthy, under-replicated and lost chunk counts and repair progress.
 - **Erasure coding (Reed–Solomon):**

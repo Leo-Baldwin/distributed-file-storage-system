@@ -58,6 +58,26 @@ public class ChunkStore {
         }
     }
 
+    private long reservedBytes; // guarded by "this": space promised to uploads in progress
+
+    /**
+     * Atomically reserves space for an incoming chunk under a quota, so concurrent uploads can't
+     * together exceed it. Pair every successful call with {@link #release}.
+     *
+     * @return false if the chunk wouldn't fit
+     */
+    public synchronized boolean tryReserve(long bytes, long quotaBytes) {
+        if (usedBytes.get() + reservedBytes + bytes > quotaBytes) {
+            return false;
+        }
+        reservedBytes += bytes;
+        return true;
+    }
+
+    public synchronized void release(long bytes) {
+        reservedBytes -= bytes;
+    }
+
     /** @return total bytes of chunk data stored */
     public long usedBytes() {
         return usedBytes.get();
@@ -143,13 +163,25 @@ public class ChunkStore {
     /**
      * Checks a stored chunk against its hash and deletes it if it is damaged.
      *
+     * A chunk is only deleted when its bytes were read successfully and don't match the hash.
+     * A read error (out of file handles, a permissions problem, a passing disk error) says
+     * nothing about the data and is thrown instead: deleting on it could wipe good copies on
+     * every host that hits the same problem.
+     *
      * @return true if the chunk was present but corrupt (and has now been deleted)
+     * @throws IOException if the chunk couldn't be read; it is left untouched
      */
     public boolean deleteIfCorrupt(String hash) throws IOException {
         ChunkHashes.requireValid(hash);
         synchronized (lockFor(hash)) {
             Path path = pathFor(hash);
-            if (!Files.exists(path) || isIntact(path, hash)) {
+            byte[] bytes;
+            try {
+                bytes = Files.readAllBytes(path);
+            } catch (NoSuchFileException e) {
+                return false;
+            }
+            if (ChunkHashes.sha256Hex(bytes).equals(hash)) {
                 return false;
             }
             long size = sizeOf(hash);

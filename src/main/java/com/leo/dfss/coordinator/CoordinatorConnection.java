@@ -250,7 +250,7 @@ public class CoordinatorConnection extends Thread {
         }
 
         String sessionId = coordinator.registerNode(req.getNodeId(), host, req.getPort(),
-                req.getCapacityBytes(), req.getFailureDomain());
+                req.getCapacityBytes(), req.getFreeBytes(), req.getFailureDomain());
 
         ack.setStatus(sessionId != null ? "OK" : "ERROR");
         ack.setMessage(sessionId != null ? "Node registered" : "Registration failed (invalid fields)");
@@ -286,7 +286,7 @@ public class CoordinatorConnection extends Thread {
     private void handleChunksAdded(Message header, byte[] body, TcpMessageWriter writer) throws IOException {
         NodeChunksAdded msg = parse(header, NodeChunksAdded.class);
         List<String> hashes = ChunkHashes.unpack(body);
-        if (!coordinator.chunksAdded(msg.nodeId(), msg.sessionId(), hashes)) {
+        if (!coordinator.chunksAdded(msg.nodeId(), msg.sessionId(), hashes, msg.inventoryComplete())) {
             writer.send(new Message("ERROR", "Unknown node or stale session: " + msg.nodeId()), null);
             return;
         }

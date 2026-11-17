@@ -15,10 +15,13 @@ import java.util.Objects;
  *                           and are recreated elsewhere (a grace period so a reboot doesn't
  *                           trigger a flood of repairs)
  * @param repairIntervalMs   how often the repair loop looks for chunks with too few copies
+ * @param taskTtlMs          how long a node may hold a task before it must discard it. A second
+ *                           DELETE for the same chunk is only issued after twice this, so two
+ *                           deletes can never both be live.
  */
 public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
                                 long heartbeatTimeoutMs, long sweepIntervalMs,
-                                long lostAfterMs, long repairIntervalMs) {
+                                long lostAfterMs, long repairIntervalMs, long taskTtlMs) {
 
     public static final int DEFAULT_PORT = 9000;
     public static final Path DEFAULT_DATA_DIR = Path.of("coordinator-data");
@@ -27,12 +30,14 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
     public static final long DEFAULT_SWEEP_INTERVAL_MS = 5_000;
     public static final long DEFAULT_LOST_AFTER_MS = 10 * 60_000;      // 10 minutes
     public static final long DEFAULT_REPAIR_INTERVAL_MS = 5_000;
+    public static final long DEFAULT_TASK_TTL_MS = 30_000;
 
     public CoordinatorConfig {
         if (port < 0 || port > 65_535) throw new IllegalArgumentException("port out of range: " + port);
         Objects.requireNonNull(dataDir, "dataDir");
         if (replicationFactor < 1) throw new IllegalArgumentException("replicationFactor must be >= 1");
-        if (heartbeatTimeoutMs <= 0 || sweepIntervalMs <= 0 || lostAfterMs < 0 || repairIntervalMs <= 0) {
+        if (heartbeatTimeoutMs <= 0 || sweepIntervalMs <= 0 || lostAfterMs < 0 || repairIntervalMs <= 0
+                || taskTtlMs <= 0) {
             throw new IllegalArgumentException("timeouts and intervals must be positive");
         }
     }
@@ -45,7 +50,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
     public static CoordinatorConfig of(int port, Path dataDir) {
         return new CoordinatorConfig(port, dataDir, DEFAULT_REPLICATION_FACTOR,
                 DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_SWEEP_INTERVAL_MS,
-                DEFAULT_LOST_AFTER_MS, DEFAULT_REPAIR_INTERVAL_MS);
+                DEFAULT_LOST_AFTER_MS, DEFAULT_REPAIR_INTERVAL_MS, DEFAULT_TASK_TTL_MS);
     }
 
     /** @return the SQLite metadata file inside {@link #dataDir} */

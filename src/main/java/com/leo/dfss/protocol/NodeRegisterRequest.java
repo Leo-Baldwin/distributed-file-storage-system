@@ -11,6 +11,7 @@ public class NodeRegisterRequest {
     private int port;
     private long capacityBytes;
     private String failureDomain;
+    private long freeBytes = -1; // -1 = unknown
     private int bodyLength = 0;
 
     public NodeRegisterRequest() {}
@@ -69,5 +70,13 @@ public class NodeRegisterRequest {
 
     public void setBodyLength(int bodyLength) {
         this.bodyLength = bodyLength;
+    }
+
+    public long getFreeBytes() {
+        return freeBytes;
+    }
+
+    public void setFreeBytes(long freeBytes) {
+        this.freeBytes = freeBytes;
     }
 }

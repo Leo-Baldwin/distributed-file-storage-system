@@ -110,7 +110,8 @@ public final class Dfs {
                     CoordinatorConfig.DEFAULT_HEARTBEAT_TIMEOUT_MS,
                     CoordinatorConfig.DEFAULT_SWEEP_INTERVAL_MS,
                     lostAfterMinutes * 60_000,
-                    CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS)).start();
+                    CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS,
+                    CoordinatorConfig.DEFAULT_TASK_TTL_MS)).start();
             return 0;
         }
     }

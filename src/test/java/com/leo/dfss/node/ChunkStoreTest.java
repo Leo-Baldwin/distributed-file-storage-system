@@ -61,6 +61,39 @@ class ChunkStoreTest {
     }
 
     @Test
+    void anUnreadableChunk_isNotTreatedAsCorrupt() throws Exception {
+        ChunkStore store = new ChunkStore(tempDir);
+        byte[] data = randomBytes(1000, 6);
+        String hash = ChunkHashes.sha256Hex(data);
+        store.put(hash, data);
+        Path file = tempDir.resolve("chunks").resolve(hash.substring(0, 2)).resolve(hash.substring(2, 4)).resolve(hash);
+
+        // e.g. a permissions problem after a restore: the data is fine, we just can't read it now
+        Files.setPosixFilePermissions(file, java.util.Set.of());
+        try {
+            assertThrows(java.io.IOException.class, () -> store.deleteIfCorrupt(hash));
+            assertTrue(Files.exists(file), "a read error must never delete a chunk");
+        } finally {
+            Files.setPosixFilePermissions(file, java.nio.file.attribute.PosixFilePermissions.fromString("rw-r--r--"));
+        }
+        assertFalse(store.deleteIfCorrupt(hash));
+        assertArrayEquals(data, store.get(hash));
+    }
+
+    @Test
+    void concurrentUploads_cannotOvershootAQuota() throws Exception {
+        ChunkStore store = new ChunkStore(tempDir);
+        long quota = 10_000;
+        int granted = 0;
+        for (int i = 0; i < 5; i++) {
+            if (store.tryReserve(4_000, quota)) granted++; // reservations pending, nothing written yet
+        }
+        assertEquals(2, granted, "only two 4 KB chunks fit in 10 KB, however many arrive at once");
+        store.release(8_000);
+        assertTrue(store.tryReserve(4_000, quota));
+    }
+
+    @Test
     void dataNotMatchingItsHash_isRejected() {
         ChunkStore store = new ChunkStore(tempDir);
         byte[] data = randomBytes(100, 2);

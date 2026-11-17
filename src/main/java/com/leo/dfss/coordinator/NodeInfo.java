@@ -34,6 +34,9 @@ public class NodeInfo {
     private volatile long lastSeenEpochMs; // Last heartbeat time (epoch millis)
     private volatile Status status; // Current availability state
 
+    // True once this registration's full chunk inventory has arrived
+    private volatile boolean inventoryComplete;
+
     /**
      * Creates a new NodeInfo record.
      * Newly registered nodes default to {@link Status#UP}.
@@ -44,6 +47,7 @@ public class NodeInfo {
                     long capacityBytes,
                     String failureDomain,
                     String sessionId,
+                    long freeBytes,
                     long lastSeenEpochMs) {
 
         this.nodeId = nodeId;
@@ -52,7 +56,8 @@ public class NodeInfo {
         this.capacityBytes = capacityBytes;
         this.failureDomain = failureDomain;
         this.sessionId = sessionId;
-        this.freeBytes = capacityBytes;
+        // Unknown (negative) free space is treated as unknown-but-empty only until the first heartbeat
+        this.freeBytes = freeBytes >= 0 ? freeBytes : capacityBytes;
         this.lastSeenEpochMs = lastSeenEpochMs;
         this.status = Status.UP;
     }
@@ -63,7 +68,7 @@ public class NodeInfo {
      */
     public static NodeInfo restored(String nodeId, String host, int port, long capacityBytes,
                                     String failureDomain, long freeBytes, long lastSeenEpochMs) {
-        NodeInfo node = new NodeInfo(nodeId, host, port, capacityBytes, failureDomain, null, lastSeenEpochMs);
+        NodeInfo node = new NodeInfo(nodeId, host, port, capacityBytes, failureDomain, null, freeBytes, lastSeenEpochMs);
         node.freeBytes = freeBytes;
         node.status = Status.DOWN;
         return node;
@@ -104,6 +109,20 @@ public class NodeInfo {
         return failureDomain;
     }
 
+    /** @return true once the node's full inventory for its current registration has arrived */
+    public boolean isInventoryComplete() {
+        return inventoryComplete;
+    }
+
+    public void markInventoryComplete() {
+        this.inventoryComplete = true;
+    }
+
+    /** @return the current registration's session ID (null for a node restored from disk) */
+    public String getSessionId() {
+        return sessionId;
+    }
+
     /** @return true if {@code sessionId} identifies this node's current registration */
     public boolean isSession(String sessionId) {
         return this.sessionId != null && this.sessionId.equals(sessionId);
@@ -135,7 +154,7 @@ public class NodeInfo {
      */
     public void updateHeartbeat(long epochMs, long freeBytes) {
         this.lastSeenEpochMs = epochMs;
-        if (freeBytes > 0) {
+        if (freeBytes >= 0) { // 0 means full and must be believed; negative means "unknown"
             this.freeBytes = freeBytes;
         }
         this.status = Status.UP;
