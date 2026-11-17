@@ -163,6 +163,39 @@ As an alternative to full copies, a file can be stored with **Reed–Solomon era
 - The arithmetic is implemented from scratch (`common/ReedSolomon.java`): GF(2⁸) with polynomial 0x11D, and a systematic Vandermonde construction so data shards are stored as-is.
 - An erasure-coded upload needs k + m machines (failure domains) to be up, and is refused with a clear error otherwise.
 
+## Security
+
+Two separate secrets protect the cluster:
+
+| Secret | Who holds it | What it protects |
+|---|---|---|
+| **Data key** (in your key file) | Only the machines you upload and download from | File contents and names. Storage hosts and the Coordinator never see it. |
+| **Cluster token** | Every machine in the cluster | Membership. Without it, nothing can talk to the Coordinator or any node. |
+
+**Encryption (client side).**
+- Each chunk is encrypted with **AES-256-GCM** before it leaves your machine, and file names are encrypted too. Hosts only ever store ciphertext.
+- Chunk encryption is deterministic: the nonce is derived from the content. The same content under the same key therefore encrypts identically, and **deduplication still works**. The trade-off is that someone with access to the stored data can see that two chunks are identical, never what they contain.
+- Downloads verify every chunk's hash, then decrypt. GCM authentication rejects a wrong key or modified data.
+- The tests prove the claim by uploading a file with a recognisable name and contents, then scanning every byte the cluster stored: node chunk stores and the Coordinator's SQLite database and WAL. No plaintext appears.
+
+**Keys.**
+- `dfs init` creates a random 256-bit master key. Separate keys for chunks, nonces and names are derived from it with HKDF.
+- The master key is stored in a key file (`~/.config/dfs/key` by default, readable only by you), encrypted under a key derived from your passphrase with **Argon2id** (64 MiB of memory, 3 passes).
+- `dfs init` also prints a **recovery key** once: the master key in Base32, with a checksum. `dfs init --recover` rebuilds the key file from it.
+- **If you lose both the passphrase and the recovery key, the data cannot be recovered by anyone.**
+
+**Authentication (every connection).** Every connection starts with a mutual challenge-response:
+- Each side proves with HMAC-SHA256 that it holds the cluster token, without sending it.
+- Fresh random challenges make a recorded exchange useless.
+- Clients check the server's proof as well, so an impostor server is rejected.
+- Unauthenticated peers get an error and are disconnected.
+
+`dfs cluster-token --out FILE` creates the token. The Coordinator and Nodes refuse to start without one unless given `--insecure-no-auth`.
+
+**Not covered yet:**
+- Connections are authenticated but not encrypted. File data is already encrypted, but chunk hashes, sizes and control messages are visible on the network. Run the cluster over WireGuard or Tailscale for network privacy (Phase 7).
+- The Coordinator's metadata still lives on one host (Phase 5).
+
 ### On-Disk Storage Layout
 
 Each Node stores chunks under their SHA-256 hash, two directory levels deep so no single directory grows too large:
@@ -287,6 +320,13 @@ This runs the tests and builds `target/dfs.jar`, a single runnable jar.
 
 Start each component in its own terminal:
 
+**0. One-time setup:** create the cluster token (copy it to every machine) and your encryption key:
+```bash
+java -jar target/dfs.jar cluster-token --out ~/.config/dfs/cluster-token
+java -jar target/dfs.jar init        # asks for a passphrase; prints your recovery key - keep it safe
+export DFS_CLUSTER_TOKEN_FILE=~/.config/dfs/cluster-token
+```
+
 **1. Start the Coordinator (port 9000, metadata in `coordinator-data/`):**
 ```bash
 java -jar target/dfs.jar coordinator
@@ -392,6 +432,11 @@ Every setting can be passed as a flag or as an environment variable. A flag wins
 | Hours between integrity scans | `node --scrub-interval-hours` | `DFS_SCRUB_INTERVAL_HOURS` | `6` (`0` disables) |
 | Upload chunk size | `put --chunk-size-kib` | `DFS_CHUNK_SIZE_KIB` | `4096` (4 MiB) |
 | Copies of an uploaded file | `put --copies` | | the cluster default |
+| Cluster token | `--cluster-token-file` (all commands) | `DFS_CLUSTER_TOKEN_FILE` | none: servers refuse to start |
+| Run a server without authentication | `--insecure-no-auth` (coordinator, node) | | off |
+| Encryption key file | `--key-file` (init, put, get) | `DFS_KEY_FILE` | `~/.config/dfs/key` |
+| Passphrase | `--passphrase-file` (init, put, get) | `DFS_PASSPHRASE_FILE`, or `DFS_PASSPHRASE` | asked in the terminal |
+| Upload without encryption | `put --no-encryption` | | off |
 | Erasure coding instead of copies | `put --erasure K+M` | | off |
 
 Fixed limits:
@@ -412,9 +457,9 @@ Fixed limits:
 ### Current Limitations
 
 - **Single Coordinator** — The Coordinator's metadata survives restarts, but it lives on one host. If that host's disk is lost, the chunks on the Nodes can't be reassembled into files. Replicating the metadata across hosts is planned (Phases 4–5).
-- **No encryption** — Data is transmitted and stored in plaintext. No authentication or access control is implemented.
+- **Connections aren't encrypted** — They're authenticated, and file data is encrypted before it's sent, but chunk hashes, sizes and control messages are visible on the network. Use WireGuard or Tailscale (Phase 7).
 - **Planning scales with the number of chunks** — Each repair cycle re-examines every chunk and stripe. That's fine for a home cluster, but it will need an incremental index at around a million chunks.
-- **Clients are trusted** — The Coordinator doesn't check that an erasure-coded stripe really encodes its chunk. A buggy client could commit a stripe that can't be decoded. Downloads would still never return wrong data (every decoded chunk is verified), but rebuilds of that stripe would keep failing. Authenticated clients come in Phase 4.
+- **Clients are trusted** — The Coordinator doesn't check that an erasure-coded stripe really encodes its chunk. Any client holding the cluster token can commit, so a buggy client could commit a stripe that can't be decoded. Downloads would still never return wrong data (every decoded chunk is verified), but rebuilds of that stripe would keep failing.
 - **Extra shard copies aren't cleaned up** — If a lost machine returns after its shards were rebuilt elsewhere, both copies are kept. That costs storage, not safety.
 - **Unreferenced chunks aren't reclaimed** — Chunks from abandoned uploads stay on disk until garbage collection arrives (Phase 6).
 - **Sequential chunk downloads** — Chunks are downloaded one at a time rather than in parallel across replicas.
@@ -431,6 +476,8 @@ This project is being developed into a self-hosted, encrypted, decentralised bac
 - **TCP Sockets** (`java.net`) — Transport layer communication
 - **Gson 2.11** — JSON serialisation/deserialisation
 - **picocli 4.7** — Command-line interface
+- **javax.crypto** — AES-256-GCM and HMAC-SHA256; HKDF implemented per RFC 5869
+- **Bouncy Castle 1.78** — Argon2id passphrase hashing
 - **Apache Maven** — Build and dependency management
 - **JUnit 5** — Unit and integration testing
 

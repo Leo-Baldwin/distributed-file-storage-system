@@ -58,6 +58,12 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
 ## Conventions
 
 - **New protocol messages:** add a POJO in `protocol/`, send it as `new Message("TYPE", gson.toJson(pojo))` with an optional body, add a `case` to the receiving connection's switch, and reply with an `ERROR` message (never an uncaught exception) on bad input.
+- **Security model (Phase 4):**
+  - **The data key** (`crypto/DataKeys`, unlocked from the key file by `crypto/KeyFile`) is used only by clients: `ClientConfig.keys`. Chunks are encrypted with `crypto/ChunkCipher` *before* hashing.
+  - **The cluster token** (`crypto/ClusterToken`) is held by every machine. `transport/Handshake` runs on every connection: `server` in `CoordinatorConnection` / `NodeConnection`, `client` in `CoordinatorClient` / `NodeSession` / `NodeServer`.
+  - **Never** give storage nodes or the Coordinator the data key.
+  - `TestCluster` runs authenticated. The CLI tests pass `--cluster-token-file cluster.tokenFile` and use `--key-file` / `--passphrase-file` in temp directories. Never touch the real `~/.config/dfs`.
+- **Mutation checks with Maven:** separate several test classes with **commas** (`-Dtest=A,B`). `+` only separates methods within one class (`A#m1+m2`). With `-Dsurefire.failIfNoSpecifiedTests=false`, a wrong pattern silently runs nothing and "passes".
 - **Validate untrusted input at the edge.** Anything from the network is untrusted: hashes, IDs, file names, lengths. Chunk hashes must pass `ChunkHashes.isValid`; file names must be plain names with no separators.
 - **Output:** client progress goes to stderr, and stdout carries results only (for example, file IDs), so `dfs` can be scripted. Failures exit non-zero.
 - **Integration tests use `TestCluster`** (`src/test/.../integration/`). It starts a coordinator and N nodes in-process on port 0, each node with its own failure domain and fast heartbeats, and waits for registration. It also supports `addNode` and `restartCoordinator`. Don't use fixed ports or `Thread.sleep` to wait for startup.

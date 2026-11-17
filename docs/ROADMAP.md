@@ -22,7 +22,7 @@ The dissertation version is preserved at the tag [`v1.0-dissertation`](https://g
 | 1 | Hardening: limits, path safety, configuration, `dfs` CLI | ✅ Done |
 | 2 | Chunks named by hash, persistent metadata, placement | ✅ Done |
 | 3 | Replication engine and erasure coding | ✅ Done |
-| 4 | Encryption and access control | 🔜 Next |
+| 4 | Encryption and access control | 🔨 Encryption + authentication done; metadata backup next |
 | 5 | Decentralised coordinator (recovery, then Raft) | Planned |
 | 6 | Backup workflow | Planned |
 | 7 | Deployment and joining new hosts | Planned |
