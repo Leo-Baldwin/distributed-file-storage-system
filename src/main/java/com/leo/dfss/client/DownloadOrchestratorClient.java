@@ -160,7 +160,12 @@ public class DownloadOrchestratorClient {
         int have = 0;
         for (int i = 0; i < rs.totalShards() && have < rs.dataShards(); i++) {
             try {
-                shards[i] = downloadChunk(group.get(1 + i), nodes, sessions, failed);
+                byte[] shard = downloadChunk(group.get(1 + i), nodes, sessions, failed);
+                if (shard.length != rs.shardSize(chunkLen)) {
+                    // A stripe that doesn't fit this chunk (e.g. written by a buggy client); never decode with it
+                    throw new IOException("shard has " + shard.length + " bytes, expected " + rs.shardSize(chunkLen));
+                }
+                shards[i] = shard;
                 have++;
             } catch (IOException e) {
                 System.err.println("Shard " + i + " of chunk " + chunkHash + " unavailable; using parity");

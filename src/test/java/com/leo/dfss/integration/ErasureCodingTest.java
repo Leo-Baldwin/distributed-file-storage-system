@@ -100,6 +100,35 @@ class ErasureCodingTest {
     }
 
     @Test
+    void identicalShards_eachNeedTheirOwnMachine() throws Exception {
+        // An all-zero chunk encodes to six identical all-zero shards: one hash for the whole stripe
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 8);
+        Path zeros = Files.write(tempDir.resolve("sparse.bin"), new byte[CHUNK]);
+        String fileId = uploader().uploadErasureCoded(zeros, 4, 2);
+        String shardHash = cluster.coordinator.getFileShards(fileId).get(0).get(0);
+        assertEquals(1, new HashSet<>(cluster.coordinator.getFileShards(fileId).get(0)).size());
+        assertEquals(6, liveDomainsHolding(shardHash));
+
+        // Lose two machines. The surviving copies are the same blob, but each covers only ONE shard
+        // index, so two indexes are uncovered and must be rebuilt on the spare machines
+        List<String> holders = new ArrayList<>(cluster.coordinator.getChunkLocations().nodesFor(shardHash));
+        killAndAwaitLost(holders.get(0));
+        killAndAwaitLost(holders.get(1));
+        TestCluster.awaitTrue(() -> liveDomainsHolding(shardHash) == 6 && cluster.coordinator.health().healthy() == 1,
+                () -> "only " + liveDomainsHolding(shardHash) + " machines hold the stripe: " + cluster.coordinator.health());
+
+        assertArrayEquals(new byte[CHUNK], download(fileId));
+    }
+
+    private long liveDomainsHolding(String hash) {
+        return cluster.coordinator.getChunkLocations().nodesFor(hash).stream()
+                .map(id -> cluster.coordinator.getNodes().get(id))
+                .filter(n -> n.getStatus() == NodeInfo.Status.UP)
+                .map(NodeInfo::getFailureDomain)
+                .distinct().count();
+    }
+
+    @Test
     void aCorruptShard_isDetected_andTheChunkIsDecodedFromOthers() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 6);
         Path input = randomFile("d.bin", 1_000_000, 4);

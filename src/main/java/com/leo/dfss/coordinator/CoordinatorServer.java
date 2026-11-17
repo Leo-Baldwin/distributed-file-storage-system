@@ -103,8 +103,11 @@ public class CoordinatorServer {
                     n.failureDomain(), n.freeBytes(), n.lastSeenEpochMs()));
         }
         requiredCopies.putAll(store.loadRequiredCopies());
-        for (MetadataStore.Stripe s : store.loadStripes()) {
-            stripes.add(s);
+        // One bulk add: CopyOnWriteArrayList copies itself on every add, so adding stripes one at
+        // a time would be quadratic in the number of stripes
+        List<MetadataStore.Stripe> loaded = store.loadStripes();
+        stripes.addAll(loaded);
+        for (MetadataStore.Stripe s : loaded) {
             shardHashes.addAll(s.shardHashes());
         }
         repairPlanner = new RepairPlanner(this, config.lostAfterMs(), config.taskTtlMs());
@@ -477,10 +480,12 @@ public class CoordinatorServer {
         if (!store.commitFile(file.fileId(), chunkHashes, shards, System.currentTimeMillis())) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + file.fileId());
         }
+        List<MetadataStore.Stripe> added = new ArrayList<>(shards.size());
         for (int c = 0; c < shards.size(); c++) {
-            stripes.add(new MetadataStore.Stripe(file.fileId(), c, file.dataShards(), file.parityShards(), shards.get(c)));
+            added.add(new MetadataStore.Stripe(file.fileId(), c, file.dataShards(), file.parityShards(), shards.get(c)));
             shardHashes.addAll(shards.get(c));
         }
+        stripes.addAll(added); // one copy, not one per stripe
         System.out.println("Committed " + file.fileName() + " (" + file.fileId() + "), " + shards.size()
                 + " chunk(s) as " + file.dataShards() + "+" + file.parityShards() + " stripes");
         return new CommitOutcome("OK", 0, "File committed");

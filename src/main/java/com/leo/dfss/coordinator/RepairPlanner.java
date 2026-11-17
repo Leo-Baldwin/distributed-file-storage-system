@@ -21,7 +21,7 @@ import java.util.Set;
  *
  * Each {@link #runCycle}, in priority order:
  * 1. <b>Settle</b> in-flight work: a copy is done once the target reports the chunk, a delete once
- *    the node stops reporting it; anything older than {@link #TASK_TIMEOUT_MS} is abandoned and
+ *    the node stops reporting it; anything older than the task timeout (twice the task TTL) is abandoned and
  *    retried later.
  * 2. <b>Repair</b>: chunks with fewer counted copies than required (copies on lost nodes don't
  *    count; copies on nodes DOWN within the grace period do) get a new copy, most endangered
@@ -42,9 +42,10 @@ public final class RepairPlanner {
 
     static final int MAX_NEW_TASKS_PER_NODE_PER_CYCLE = 4;
     static final int MAX_IN_FLIGHT = 64;
-    static final long TASK_TIMEOUT_MS = 60_000;
+
     static final double REBALANCE_THRESHOLD = 0.10; // fill-ratio gap (10 percentage points)
     static final int MAX_MOVES_PER_CYCLE = 4;
+    static final int MAX_SOURCES_PER_SHARD = 3;
 
 
 
@@ -56,8 +57,14 @@ public final class RepairPlanner {
 
     private enum Kind { REPAIR, MOVE, DELETE }
 
-    /** @param nodeSession for DELETE, the victim's registration session when the task was issued */
-    private record InFlight(Kind kind, String nodeId, long deadlineEpochMs, String nodeSession) {
+    /**
+     * @param nodeSession for DELETE, the victim's registration session when the task was issued
+     * @param sourceNodeId for MOVE, the node the chunk is being moved off
+     */
+    private record InFlight(Kind kind, String nodeId, long deadlineEpochMs, String nodeSession, String sourceNodeId) {
+        InFlight(Kind kind, String nodeId, long deadlineEpochMs, String nodeSession) {
+            this(kind, nodeId, deadlineEpochMs, nodeSession, null);
+        }
     }
 
     /** Per-chunk view used while planning. */
@@ -76,10 +83,14 @@ public final class RepairPlanner {
     // leaves ample room for heartbeat delivery, so at most one DELETE per chunk is ever
     // executable: the engine can't delete two copies on the strength of each other.
     private final long deleteCooldownMs;
+    private final long taskTimeoutMs;
 
     private final Map<String, InFlight> inFlight = new HashMap<>();
     private final Map<String, Deque<NodeTask>> queued = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, Long> deleteCooldownUntil = new HashMap<>();
+    // For completed rebalancing moves: chunk hash → the node it was moved off, whose copy is the
+    // one to remove (decided when the move was planned, not from free-space figures that may be stale)
+    private final Map<String, String> movedFrom = new HashMap<>();
     // DELETEs issued by a previous Coordinator run may still be executable; issue none until they expire
     private final long noDeletesBeforeEpochMs;
     private long repairsCompleted;
@@ -92,6 +103,9 @@ public final class RepairPlanner {
         this.lostAfterMs = lostAfterMs;
         this.taskTtlMs = taskTtlMs;
         this.deleteCooldownMs = 2 * taskTtlMs;
+        // A task not completed within this long is abandoned and retried. The node must start it
+        // within the TTL; the rest is time to transfer and report the chunk.
+        this.taskTimeoutMs = 2 * taskTtlMs;
         this.noDeletesBeforeEpochMs = System.currentTimeMillis() + deleteCooldownMs;
     }
 
@@ -176,34 +190,82 @@ public final class RepairPlanner {
     }
 
     /** Per-stripe view: which shards are counted, which are readable now, and where. */
-    private record StripeState(MetadataStore.Stripe stripe, boolean[] counted, NodeInfo[] liveHolder,
+    private record StripeState(MetadataStore.Stripe stripe, boolean[] counted, List<List<NodeInfo>> liveHolders,
                                Set<String> holderIds, Set<String> countedDomains, int missing, int live) {
     }
 
+    /**
+     * Works out which shards of a stripe are safely stored.
+     *
+     * A shard index only counts if it can be paired with its own machine: each counted failure
+     * domain may vouch for at most one index. Without this, two shards with identical content
+     * (e.g. two all-zero data shards of a sparse chunk share one hash) would both be "covered" by
+     * a single stored blob on a single machine, hiding a lost shard from health and repair.
+     * The pairing is a maximum bipartite matching (index → domain), found with augmenting paths;
+     * stripes are at most {@link CoordinatorServer#MAX_SHARDS} wide, so this is cheap.
+     */
     private StripeState stripeState(MetadataStore.Stripe stripe, long now) {
         int n = stripe.shardHashes().size();
-        boolean[] counted = new boolean[n];
-        NodeInfo[] liveHolder = new NodeInfo[n];
+        List<List<String>> candidateDomains = new ArrayList<>(n);
+        List<List<NodeInfo>> liveHolders = new ArrayList<>(n);
         Set<String> holderIds = new HashSet<>();
         Set<String> countedDomains = new HashSet<>();
-        int missing = 0, live = 0;
+        int liveCount = 0;
         for (int i = 0; i < n; i++) {
+            Set<String> domains = new HashSet<>();
+            List<NodeInfo> live = new ArrayList<>();
             for (String id : coordinator.getChunkLocations().nodesFor(stripe.shardHashes().get(i))) {
                 holderIds.add(id);
                 NodeInfo node = coordinator.getNodes().get(id);
                 if (node == null) continue;
                 if (node.copiesCount(now, lostAfterMs)) {
-                    counted[i] = true;
+                    domains.add(node.getFailureDomain());
                     countedDomains.add(node.getFailureDomain());
                 }
-                if (node.getStatus() == NodeInfo.Status.UP && liveHolder[i] == null) {
-                    liveHolder[i] = node;
+                if (node.getStatus() == NodeInfo.Status.UP) {
+                    live.add(node);
                 }
             }
-            if (!counted[i]) missing++;
-            if (liveHolder[i] != null) live++;
+            candidateDomains.add(new ArrayList<>(domains));
+            liveHolders.add(live);
+            // Readability only needs the bytes, so an identical blob serves every index it matches
+            if (!live.isEmpty()) liveCount++;
         }
-        return new StripeState(stripe, counted, liveHolder, holderIds, countedDomains, missing, live);
+
+        boolean[] counted = matchShardsToDomains(candidateDomains);
+        int missing = 0;
+        for (boolean c : counted) {
+            if (!c) missing++;
+        }
+        return new StripeState(stripe, counted, liveHolders, holderIds, countedDomains, missing, liveCount);
+    }
+
+    /** @return for each shard index, whether it was paired with a distinct domain */
+    static boolean[] matchShardsToDomains(List<List<String>> candidateDomains) {
+        int n = candidateDomains.size();
+        Map<String, Integer> domainOwner = new HashMap<>();
+        for (int i = 0; i < n; i++) {
+            augment(i, candidateDomains, domainOwner, new HashSet<>());
+        }
+        // Read the final assignment (augmenting paths move indexes between domains as they go)
+        boolean[] result = new boolean[n];
+        for (int owner : domainOwner.values()) {
+            result[owner] = true;
+        }
+        return result;
+    }
+
+    private static boolean augment(int index, List<List<String>> candidates, Map<String, Integer> owner,
+                                   Set<String> visited) {
+        for (String domain : candidates.get(index)) {
+            if (!visited.add(domain)) continue;
+            Integer current = owner.get(domain);
+            if (current == null || augment(current, candidates, owner, visited)) {
+                owner.put(domain, index);
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -230,12 +292,16 @@ public final class RepairPlanner {
                 NodeInfo t = f == null ? null : coordinator.getNodes().get(f.nodeId());
                 if (t != null) excludedDomains.add(t.getFailureDomain());
             }
+            // Every live holder of each shard (up to a few), so a holder that just died, or one
+            // that is unreachable from the rebuilding node, doesn't sink the whole rebuild
             List<NodeTask.ShardSource> sources = new ArrayList<>();
-            for (int i = 0; i < s.liveHolder().length; i++) {
-                NodeInfo h = s.liveHolder()[i];
-                if (h != null) {
+            for (int i = 0; i < s.liveHolders().size(); i++) {
+                List<NodeInfo> holders = s.liveHolders().get(i);
+                for (int h = 0; h < Math.min(MAX_SOURCES_PER_SHARD, holders.size()); h++) {
+                    // Rotate the starting holder by index so identical shards are fetched from different nodes
+                    NodeInfo holder = holders.get((h + i) % holders.size());
                     sources.add(new NodeTask.ShardSource(i, stripe.shardHashes().get(i),
-                            new NodeEndpoint(h.getNodeId(), h.getHost(), h.getPort())));
+                            new NodeEndpoint(holder.getNodeId(), holder.getHost(), holder.getPort())));
                 }
             }
             for (int i = 0; i < s.counted().length; i++) {
@@ -254,7 +320,7 @@ public final class RepairPlanner {
                 }
                 enqueue(target.getNodeId(), NodeTask.reconstruct(hash, i, stripe.dataShards(), stripe.parityShards(),
                         sources, taskTtlMs));
-                inFlight.put(hash, new InFlight(Kind.REPAIR, target.getNodeId(), now + TASK_TIMEOUT_MS, null));
+                inFlight.put(hash, new InFlight(Kind.REPAIR, target.getNodeId(), now + taskTimeoutMs, null));
                 newTasksPerNode.merge(target.getNodeId(), 1, Integer::sum);
                 excludedDomains.add(target.getFailureDomain());
             }
@@ -284,12 +350,12 @@ public final class RepairPlanner {
                     || inFlight.containsKey(s.hash()) || deleteCooldownUntil.containsKey(s.hash())) {
                 continue;
             }
-            NodeInfo victim = surplusVictim(s.live());
+            NodeInfo victim = surplusVictim(s.live(), movedFrom.remove(s.hash()));
             if (newTasksPerNode.getOrDefault(victim.getNodeId(), 0) >= MAX_NEW_TASKS_PER_NODE_PER_CYCLE) {
                 continue;
             }
             enqueue(victim.getNodeId(), NodeTask.delete(s.hash(), taskTtlMs));
-            inFlight.put(s.hash(), new InFlight(Kind.DELETE, victim.getNodeId(), now + TASK_TIMEOUT_MS,
+            inFlight.put(s.hash(), new InFlight(Kind.DELETE, victim.getNodeId(), now + taskTimeoutMs,
                     victim.getSessionId()));
             deleteCooldownUntil.put(s.hash(), now + deleteCooldownMs);
             newTasksPerNode.merge(victim.getNodeId(), 1, Integer::sum);
@@ -308,16 +374,20 @@ public final class RepairPlanner {
      * Which copy to remove: one in a failure domain holding two or more (it adds the least
      * protection), otherwise the one on the fullest node.
      */
-    private static NodeInfo surplusVictim(List<NodeInfo> live) {
+    private static NodeInfo surplusVictim(List<NodeInfo> live, String movedFromNodeId) {
         Map<String, Integer> perDomain = new HashMap<>();
         for (NodeInfo n : live) {
             perDomain.merge(n.getFailureDomain(), 1, Integer::sum);
         }
         Comparator<NodeInfo> fullestFirst = Comparator.comparingDouble(RepairPlanner::fillRatio).reversed()
                 .thenComparing(NodeInfo::getNodeId);
+        // 1. A copy in a domain holding two adds the least protection
+        // 2. After a rebalancing move, the copy on the node it was moved off
+        // 3. Otherwise the copy on the fullest node
         return live.stream()
                 .filter(n -> perDomain.get(n.getFailureDomain()) > 1)
                 .min(fullestFirst)
+                .or(() -> live.stream().filter(n -> n.getNodeId().equals(movedFromNodeId)).findFirst())
                 .orElseGet(() -> live.stream().min(fullestFirst).orElseThrow());
     }
 
@@ -371,7 +441,8 @@ public final class RepairPlanner {
                            Map<String, Integer> newTasksPerNode, long now) {
         NodeEndpoint endpoint = new NodeEndpoint(target.getNodeId(), target.getHost(), target.getPort());
         enqueue(source.getNodeId(), NodeTask.replicate(hash, endpoint, taskTtlMs));
-        inFlight.put(hash, new InFlight(kind, target.getNodeId(), now + TASK_TIMEOUT_MS, null));
+        inFlight.put(hash, new InFlight(kind, target.getNodeId(), now + taskTimeoutMs, null,
+                kind == Kind.MOVE ? source.getNodeId() : null));
         newTasksPerNode.merge(source.getNodeId(), 1, Integer::sum);
     }
 
@@ -420,7 +491,10 @@ public final class RepairPlanner {
             if (done) {
                 switch (f.kind()) {
                     case REPAIR -> repairsCompleted++;
-                    case MOVE -> movesCompleted++;
+                    case MOVE -> {
+                        movesCompleted++;
+                        movedFrom.put(e.getKey(), f.sourceNodeId());
+                    }
                     case DELETE -> surplusRemoved++;
                 }
                 it.remove();

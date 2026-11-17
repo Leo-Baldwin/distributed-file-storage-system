@@ -212,4 +212,25 @@ class SurplusRemovalTest {
         // protection there is until a third machine joins
         assertEquals(List.of(), deletesScheduled("a1", "a2", "a3", "b"));
     }
+
+    @Test
+    void afterARebalancingMove_theCopyOnTheSourceIsRemoved_evenWithStaleFreeSpaceFigures() throws Exception {
+        pastStartupCooldown();
+        node("full", "d1", 100);   // 90% full
+        node("empty", "d2", 900);  // 10% full
+        chunkHeldBy(1, "full");
+
+        c.runRepairCycle(); // rebalancing: copy the chunk from "full" to "empty"
+        List<NodeTask> tasks = c.takeRepairTasks("full");
+        assertEquals(1, tasks.size());
+        assertEquals("empty", tasks.get(0).target().nodeId());
+        assertTrue(c.chunksAdded("empty", sessions.get("empty"), List.of(hash)));
+
+        // Free-space figures lag behind: make "empty" look like the fullest node now
+        c.handleHeartbeat("empty", sessions.get("empty"), System.currentTimeMillis(), 50);
+        c.handleHeartbeat("full", sessions.get("full"), System.currentTimeMillis(), 950);
+
+        c.runRepairCycle(); // the move is done; the old copy must go, not the new one
+        assertEquals(List.of("full"), deletesScheduled("full", "empty"));
+    }
 }

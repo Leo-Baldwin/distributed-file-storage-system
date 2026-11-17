@@ -96,12 +96,44 @@ class ReedSolomonTest {
         byte[][] original = rs.encode(data);
         for (int trial = 0; trial < 200; trial++) {
             byte[][] shards = copy(original);
-            for (int lost = 0; lost < 4; lost++) {
-                shards[rnd.nextInt(14)] = null;
+            int lost = 0;
+            while (lost < 4) { // exactly 4 distinct shards lost every trial
+                int i = rnd.nextInt(14);
+                if (shards[i] != null) {
+                    shards[i] = null;
+                    lost++;
+                }
             }
             rs.reconstruct(shards);
             assertTrue(Arrays.deepEquals(original, shards));
             assertArrayEquals(data, rs.join(shards, data.length));
+        }
+    }
+
+    @Test
+    void edgeCases_k1_widestCode_andAllZeroData() {
+        // k = 1 is plain replication: every shard is a copy of the data
+        ReedSolomon one = new ReedSolomon(1, 3);
+        byte[] d = random(50, 9);
+        for (byte[] shard : one.encode(d)) assertArrayEquals(d, shard);
+
+        // The widest code the field allows: 256 shards, lose all 64 parity-sized slots at random
+        ReedSolomon wide = new ReedSolomon(192, 64);
+        byte[] data = random(192 * 7 + 3, 10);
+        byte[][] original = wide.encode(data);
+        byte[][] shards = copy(original);
+        Random rnd = new Random(11);
+        int lost = 0;
+        while (lost < 64) {
+            int i = rnd.nextInt(256);
+            if (shards[i] != null) { shards[i] = null; lost++; }
+        }
+        wide.reconstruct(shards);
+        assertArrayEquals(data, wide.join(shards, data.length));
+
+        // All-zero data gives all-zero shards (identical content, hence identical hashes)
+        for (byte[] shard : new ReedSolomon(4, 2).encode(new byte[1000])) {
+            assertArrayEquals(new byte[250], shard);
         }
     }
 

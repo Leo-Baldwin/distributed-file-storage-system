@@ -414,6 +414,8 @@ Fixed limits:
 - **Single Coordinator** — The Coordinator's metadata survives restarts, but it lives on one host. If that host's disk is lost, the chunks on the Nodes can't be reassembled into files. Replicating the metadata across hosts is planned (Phases 4–5).
 - **No encryption** — Data is transmitted and stored in plaintext. No authentication or access control is implemented.
 - **Planning scales with the number of chunks** — Each repair cycle re-examines every chunk and stripe. That's fine for a home cluster, but it will need an incremental index at around a million chunks.
+- **Clients are trusted** — The Coordinator doesn't check that an erasure-coded stripe really encodes its chunk. A buggy client could commit a stripe that can't be decoded. Downloads would still never return wrong data (every decoded chunk is verified), but rebuilds of that stripe would keep failing. Authenticated clients come in Phase 4.
+- **Extra shard copies aren't cleaned up** — If a lost machine returns after its shards were rebuilt elsewhere, both copies are kept. That costs storage, not safety.
 - **Unreferenced chunks aren't reclaimed** — Chunks from abandoned uploads stay on disk until garbage collection arrives (Phase 6).
 - **Sequential chunk downloads** — Chunks are downloaded one at a time rather than in parallel across replicas.
 
