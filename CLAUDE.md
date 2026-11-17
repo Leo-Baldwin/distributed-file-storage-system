@@ -11,8 +11,8 @@ A distributed, replicated file storage system in Java 21, which began as Leo Bal
 ## Hard rules
 
 - **Never read, back up or test against the user's personal data.** That means `~/Documents`, `~/Desktop`, `~/Pictures`, Photos, iCloud Drive and anything under `~/Library`. This system is not a backup of Apple or iCloud data. Tests and manual runs use generated data in temporary directories only.
-- **Each phase or feature goes on its own branch with a PR.** Don't commit to `main` directly. Don't merge a PR unless the user says to.
-- **CI must stay green.** `.github/workflows/ci.yml` runs `mvn -B test` on PRs and on pushes to `main`.
+- **Workflow: commit to local `main`, never push.** Commit regularly as work progresses, with the full test suite passing at every commit. Leo reviews and pushes to GitHub when they choose; don't run `git push` or open pull requests. (Phases 0–2 used PRs; that has stopped.)
+- **CI must stay green.** `.github/workflows/ci.yml` runs `mvn -B test` on every push to `main`, so a broken commit shows up as soon as Leo pushes it.
 - **Every behaviour change comes with tests.** The project's credibility rests on the test suite.
 - AI and distributed processing are optional extensions (Phase 9). Don't let them drive core design.
 
@@ -50,5 +50,5 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
 - **Output:** client progress goes to stderr, and stdout carries results only (for example, file IDs), so `dfs` can be scripted. Failures exit non-zero.
 - **Integration tests use `TestCluster`** (`src/test/.../integration/`). It starts a coordinator and N nodes in-process on port 0, each node with its own failure domain and fast heartbeats, and waits for registration. It also supports `addNode` and `restartCoordinator`. Don't use fixed ports or `Thread.sleep` to wait for startup.
 - **Check that a test can actually fail.** For an important fix, remove it temporarily and confirm a test goes red. Phase 2 had three tests that couldn't fail until this was done.
-- **Every phase gets an independent review** (a fresh agent reading the diff) before merge. It found a real durability bug in Phase 2.
+- **Every phase gets an independent review** (a fresh agent reading the phase's commits) before the phase is called done; fix its findings in follow-up commits. It found a real durability bug in Phase 2.
 - Keep the existing code style: Javadoc on public classes and methods, comments that explain *why*.
