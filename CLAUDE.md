@@ -44,6 +44,11 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
     - no DELETEs for one cooldown after startup
     
     Nodes run DELETEs immediately and discard any task older than its TTL.
+  - **Erasure-coded files** (`dataShards`/`parityShards` on the file; stripes in the `file_shards` table and the in-memory `stripes()`):
+    - Each chunk becomes k + m shard blobs on distinct domains.
+    - The commit body holds, per chunk, the chunk hash and then the k + m shard hashes.
+    - The planner's `scheduleShardRebuilds` issues `RECONSTRUCT` tasks to a node, which fetches k shards, decodes, verifies and stores.
+    - Shards are excluded from surplus removal and rebalancing (`isShard`).
 - **Node** (`node/`): the data plane. `ChunkStore` is content-addressed: `chunks/ab/cd/<sha256>`, verified on write, fsynced before it's acknowledged, deduplicated, and damaged copies are rewritten. It tracks `usedBytes` for quotas, reserving space atomically. `deleteIfCorrupt` deletes only on a successful read with a hash mismatch, **never on a read error**. Scrubbing (`scrubNow`) runs in the background. `NodeServer` registers, sends its full inventory (`NODE_CHUNKS_ADDED`), then reports new chunks and heartbeats; it re-registers if the connection is lost or its session goes stale. Its persistent ID is in `<dataDir>/node-id`.
 - **Client** (`client/`): `UploadOrchestratorClient` and `DownloadOrchestratorClient`, plus `CoordinatorClient` and `NodeSession` (one reusable connection each). Uploads hash chunks, write to all targets in parallel, then commit the hash list (retrying on `MISSING_CHUNKS`). Downloads verify every chunk's hash. An unreachable node is skipped for the whole download; a bad copy is only skipped for that chunk.
 - **Protocol** (`protocol/`, `transport/`): a 4-byte header length, then a JSON header (`Message`: type, data, bodyLength), then an optional binary body. Limits: 64 KiB header and 16 MiB body, enforced on both read and write. Newer messages are Java records. Lists of hashes always travel in the binary body (`common/ChunkHashes.pack`, `protocol/ChunkPlacements`), never in the JSON header.

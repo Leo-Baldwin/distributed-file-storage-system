@@ -196,11 +196,30 @@ public final class Dfs {
                 defaultValue = "0")
         int copies;
 
+        @Option(names = "--erasure", paramLabel = "K+M",
+                description = "Store with erasure coding instead of full copies: each chunk becomes K data "
+                        + "and M parity pieces on K+M different machines; any K rebuild it, so M machines "
+                        + "can be lost. E.g. 4+2 survives 2 losses at 1.5x storage.")
+        String erasure;
+
         @Override
         public Integer call() {
             UploadOrchestratorClient client = new UploadOrchestratorClient(toConfig());
+            int k = 0, m = 0;
+            if (erasure != null) {
+                String[] parts = erasure.split("\\+");
+                try {
+                    k = Integer.parseInt(parts[0].trim());
+                    m = Integer.parseInt(parts[1].trim());
+                } catch (RuntimeException e) {
+                    throw new CommandLine.ParameterException(new CommandLine(this), "--erasure must look like 4+2");
+                }
+                if (copies != 0) {
+                    throw new CommandLine.ParameterException(new CommandLine(this), "use either --copies or --erasure");
+                }
+            }
             for (Path file : files) {
-                String fileId = client.uploadFile(file, copies);
+                String fileId = k > 0 ? client.uploadErasureCoded(file, k, m) : client.uploadFile(file, copies);
                 System.out.println(fileId + "  " + file.getFileName());
             }
             return 0;

@@ -68,6 +68,21 @@ public class UploadOrchestratorClient {
      * @return the new file's ID
      */
     public String uploadFile(Path filePath, int copies) {
+        return uploadFile(filePath, copies, 0, 0);
+    }
+
+    /**
+     * Uploads a file with erasure coding: each chunk is split into {@code dataShards} pieces plus
+     * {@code parityShards} parity pieces, each stored on a different machine. Any
+     * {@code dataShards} of them rebuild the chunk.
+     *
+     * @return the new file's ID
+     */
+    public String uploadErasureCoded(Path filePath, int dataShards, int parityShards) {
+        return uploadFile(filePath, 0, dataShards, parityShards);
+    }
+
+    private String uploadFile(Path filePath, int copies, int dataShards, int parityShards) {
         long fileSize;
         String fileName;
         try {
@@ -80,7 +95,7 @@ public class UploadOrchestratorClient {
         FilesInitResponse init;
         try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
             init = coordinator.request("FILES_INIT_REQUEST",
-                    new FilesInitRequest(fileName, fileSize, config.chunkSizeBytes(), copies), null,
+                    new FilesInitRequest(fileName, fileSize, config.chunkSizeBytes(), copies, dataShards, parityShards), null,
                     "FILES_INIT_RESPONSE", FilesInitResponse.class);
         } catch (IOException e) {
             throw new RuntimeException("Failed to start upload with Coordinator: " + e.getMessage(), e);
@@ -92,7 +107,7 @@ public class UploadOrchestratorClient {
             System.err.println("WARNING: " + init.warning());
         }
 
-        List<String> hashes = uploadChunks(filePath, init);
+        List<String> hashes = init.dataShards() > 0 ? uploadStripes(filePath, init) : uploadChunks(filePath, init);
         commit(init.fileId(), hashes);
         return init.fileId();
     }
@@ -155,6 +170,73 @@ public class UploadOrchestratorClient {
             throw new RuntimeException("Upload interrupted", e);
         } catch (IOException e) {
             throw new RuntimeException("Failed during chunk uploads: " + e.getMessage(), e);
+        } finally {
+            pool.shutdownNow();
+            sessions.forEach(NodeSession::close);
+        }
+        return hashes;
+    }
+
+    /**
+     * Erasure-coded upload: each chunk is encoded into k + m shards and shard i is written to
+     * target i (each on a different machine), in parallel.
+     *
+     * @return per chunk: the chunk's hash, then its k + m shard hashes
+     */
+    private List<String> uploadStripes(Path filePath, FilesInitResponse init) {
+        List<NodeEndpoint> targets = init.uploadTargets();
+        com.leo.dfss.common.ReedSolomon rs = new com.leo.dfss.common.ReedSolomon(init.dataShards(), init.parityShards());
+        if (targets == null || targets.size() != rs.totalShards()) {
+            throw new IllegalStateException("Coordinator returned " + (targets == null ? 0 : targets.size())
+                    + " targets for " + rs.totalShards() + " shards");
+        }
+
+        int chunkSizeBytes = init.chunkSizeBytes();
+        List<String> hashes = new ArrayList<>();
+        List<NodeSession> sessions = new ArrayList<>();
+        ExecutorService pool = Executors.newFixedThreadPool(targets.size());
+        try (var in = Files.newInputStream(filePath)) {
+            for (NodeEndpoint target : targets) {
+                sessions.add(NodeSession.open(target.host(), target.port()));
+            }
+            byte[] buffer = new byte[chunkSizeBytes];
+            int chunks = 0;
+            while (true) {
+                int bytesRead = in.readNBytes(buffer, 0, chunkSizeBytes);
+                if (bytesRead == 0) {
+                    break;
+                }
+                byte[] chunk = Arrays.copyOf(buffer, bytesRead);
+                byte[][] shards = rs.encode(chunk);
+                hashes.add(ChunkHashes.sha256Hex(chunk));
+
+                List<Future<?>> writes = new ArrayList<>();
+                for (int i = 0; i < shards.length; i++) {
+                    byte[] shard = shards[i];
+                    String shardHash = ChunkHashes.sha256Hex(shard);
+                    hashes.add(shardHash);
+                    NodeSession session = sessions.get(i);
+                    writes.add(pool.submit(() -> {
+                        session.uploadChunk(shardHash, shard);
+                        return null;
+                    }));
+                }
+                for (Future<?> write : writes) {
+                    write.get();
+                }
+                chunks++;
+            }
+            if (chunks != init.totalChunks()) {
+                throw new IllegalStateException("File changed during upload: read " + chunks
+                        + " chunks, expected " + init.totalChunks());
+            }
+        } catch (ExecutionException e) {
+            throw new RuntimeException("Failed during shard uploads: " + e.getCause().getMessage(), e.getCause());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException("Upload interrupted", e);
+        } catch (IOException e) {
+            throw new RuntimeException("Failed during shard uploads: " + e.getMessage(), e);
         } finally {
             pool.shutdownNow();
             sessions.forEach(NodeSession::close);

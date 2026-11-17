@@ -48,6 +48,9 @@ public class CoordinatorServer {
     /** Most copies a file may ask for. */
     public static final int MAX_COPIES = 16;
 
+    /** Most shards (k + m) per erasure-coded chunk. */
+    public static final int MAX_SHARDS = 32;
+
     private final CoordinatorConfig config;
     private final MetadataStore store;
     private final ChunkLocations locations = new ChunkLocations();
@@ -55,6 +58,10 @@ public class CoordinatorServer {
     // For every chunk of a committed file: how many copies it must have (the repair loop's checklist)
     private final Map<String, Integer> requiredCopies = new ConcurrentHashMap<>();
     private final RepairPlanner repairPlanner;
+
+    // Every stripe of every committed erasure-coded file, and the set of all their shard hashes
+    private final List<MetadataStore.Stripe> stripes = new CopyOnWriteArrayList<>();
+    private final java.util.Set<String> shardHashes = ConcurrentHashMap.newKeySet();
 
     // Node registry: nodeId -> NodeInfo (restored from the store at startup, all DOWN until they register)
     private final Map<String, NodeInfo> nodes = new ConcurrentHashMap<>();
@@ -96,6 +103,10 @@ public class CoordinatorServer {
                     n.failureDomain(), n.freeBytes(), n.lastSeenEpochMs()));
         }
         requiredCopies.putAll(store.loadRequiredCopies());
+        for (MetadataStore.Stripe s : store.loadStripes()) {
+            stripes.add(s);
+            shardHashes.addAll(s.shardHashes());
+        }
         repairPlanner = new RepairPlanner(this, config.lostAfterMs(), config.taskTtlMs());
     }
 
@@ -257,6 +268,16 @@ public class CoordinatorServer {
         return repairPlanner.health(System.currentTimeMillis());
     }
 
+    /** @return every stripe of every committed erasure-coded file (live view) */
+    public List<MetadataStore.Stripe> stripes() {
+        return stripes;
+    }
+
+    /** @return true if {@code hash} is a shard of some erasure-coded file */
+    boolean isShard(String hash) {
+        return shardHashes.contains(hash);
+    }
+
     /** @return chunk hash → copies required, for every chunk of a committed file (live view) */
     Map<String, Integer> requiredCopies() {
         return requiredCopies;
@@ -284,6 +305,19 @@ public class CoordinatorServer {
      * @throws IllegalArgumentException if the file would have too many chunks
      */
     public UploadPlan initFileUpload(String filename, long totalSizeBytes, int chunkSizeBytes, int copies) {
+        return initFileUpload(filename, totalSizeBytes, chunkSizeBytes, copies, 0, 0);
+    }
+
+    /**
+     * @param dataShards   erasure coding: data shards per chunk (k); 0 = full copies
+     * @param parityShards erasure coding: parity shards per chunk (m)
+     * @throws IllegalStateException if erasure coding needs more machines than are UP
+     */
+    public UploadPlan initFileUpload(String filename, long totalSizeBytes, int chunkSizeBytes, int copies,
+                                     int dataShards, int parityShards) {
+        if (dataShards > 0 || parityShards > 0) {
+            return initErasureCodedUpload(filename, totalSizeBytes, chunkSizeBytes, dataShards, parityShards);
+        }
         if (FileMetadata.totalChunks(totalSizeBytes, chunkSizeBytes) > MAX_CHUNKS_PER_FILE) {
             throw new IllegalArgumentException("File would have more than " + MAX_CHUNKS_PER_FILE
                     + " chunks; use a larger chunk size");
@@ -310,6 +344,31 @@ public class CoordinatorServer {
         System.out.println("Upload started: " + file.fileName() + " (" + file.fileId() + ") -> "
                 + targets.stream().map(NodeInfo::getNodeId).toList());
         return new UploadPlan(file, targets, warning);
+    }
+
+    private UploadPlan initErasureCodedUpload(String filename, long totalSizeBytes, int chunkSizeBytes,
+                                              int k, int m) {
+        if (k < 1 || m < 1 || k + m > MAX_SHARDS) {
+            throw new IllegalArgumentException("erasure coding needs k >= 1, m >= 1 and k + m <= " + MAX_SHARDS);
+        }
+        long chunks = FileMetadata.totalChunks(totalSizeBytes, chunkSizeBytes);
+        if (chunks * (1 + k + m) > MAX_CHUNKS_PER_FILE) {
+            throw new IllegalArgumentException("File has too many chunks for " + k + "+" + m
+                    + " erasure coding; use a larger chunk size");
+        }
+        // Every shard of a chunk must be on a different machine, or losing one machine could
+        // take out several shards at once
+        List<NodeInfo> targets = selectPlacement(k + m);
+        if (targets.size() < k + m) {
+            throw new IllegalStateException(k + "+" + m + " erasure coding needs " + (k + m)
+                    + " machines (failure domains), but only " + targets.size() + " are available");
+        }
+        FileMetadata file = new FileMetadata(UUID.randomUUID().toString(), filename, totalSizeBytes,
+                chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), 1, k, m);
+        store.insertFile(file);
+        System.out.println("Erasure-coded upload started: " + file.fileName() + " (" + file.fileId() + ", "
+                + k + "+" + m + ")");
+        return new UploadPlan(file, targets, null);
     }
 
     /**
@@ -367,6 +426,9 @@ public class CoordinatorServer {
         if (file.get().status() != FileMetadata.Status.UPLOADING) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + fileId);
         }
+        if (file.get().isErasureCoded()) {
+            return commitErasureCoded(file.get(), chunkHashes);
+        }
         if (chunkHashes.size() != file.get().totalChunks()) {
             return new CommitOutcome("ERROR", 0, "Expected " + file.get().totalChunks()
                     + " chunk hashes but got " + chunkHashes.size());
@@ -387,6 +449,46 @@ public class CoordinatorServer {
         System.out.println("Committed " + file.get().fileName() + " (" + fileId + "), "
                 + chunkHashes.size() + " chunk(s)");
         return new CommitOutcome("OK", 0, "File committed");
+    }
+
+    /**
+     * Commits an erasure-coded file. The hash list holds, per chunk, the chunk's hash followed by
+     * its k + m shard hashes. Every shard must already be held by a node.
+     */
+    private CommitOutcome commitErasureCoded(FileMetadata file, List<String> hashes) {
+        int n = file.totalShards();
+        if (hashes.size() != file.totalChunks() * (1 + n)) {
+            return new CommitOutcome("ERROR", 0, "Expected " + file.totalChunks() * (1 + n)
+                    + " hashes (chunk + " + n + " shards per chunk) but got " + hashes.size());
+        }
+        List<String> chunkHashes = new ArrayList<>();
+        List<List<String>> shards = new ArrayList<>();
+        List<String> allShards = new ArrayList<>();
+        for (int i = 0; i < hashes.size(); i += 1 + n) {
+            chunkHashes.add(hashes.get(i));
+            List<String> stripe = List.copyOf(hashes.subList(i + 1, i + 1 + n));
+            shards.add(stripe);
+            allShards.addAll(stripe);
+        }
+        int missing = locations.countUnlocated(allShards);
+        if (missing > 0) {
+            return new CommitOutcome("MISSING_CHUNKS", missing, missing + " shard(s) not yet held by any node");
+        }
+        if (!store.commitFile(file.fileId(), chunkHashes, shards, System.currentTimeMillis())) {
+            return new CommitOutcome("ERROR", 0, "File is not uploading: " + file.fileId());
+        }
+        for (int c = 0; c < shards.size(); c++) {
+            stripes.add(new MetadataStore.Stripe(file.fileId(), c, file.dataShards(), file.parityShards(), shards.get(c)));
+            shardHashes.addAll(shards.get(c));
+        }
+        System.out.println("Committed " + file.fileName() + " (" + file.fileId() + "), " + shards.size()
+                + " chunk(s) as " + file.dataShards() + "+" + file.parityShards() + " stripes");
+        return new CommitOutcome("OK", 0, "File committed");
+    }
+
+    /** @return the committed erasure-coded file's shard hashes, per chunk */
+    public List<List<String>> getFileShards(String fileId) {
+        return store.getFileShards(fileId);
     }
 
     public Optional<FileMetadata> getFile(String fileId) {

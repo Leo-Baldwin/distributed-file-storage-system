@@ -142,7 +142,7 @@ public class CoordinatorConnection extends Thread {
         CoordinatorServer.UploadPlan plan;
         try {
             plan = coordinator.initFileUpload(filename, request.totalSizeBytes(), request.chunkSizeBytes(),
-                    request.copies());
+                    request.copies(), request.dataShards(), request.parityShards());
         } catch (IllegalStateException e) {
             // e.g. no storage nodes are UP
             writer.send(new Message("ERROR", e.getMessage()), null);
@@ -153,7 +153,8 @@ public class CoordinatorConnection extends Thread {
                 .map(n -> new NodeEndpoint(n.getNodeId(), n.getHost(), n.getPort()))
                 .toList();
         FilesInitResponse response = new FilesInitResponse(plan.file().fileId(),
-                (int) plan.file().totalChunks(), plan.file().chunkSizeBytes(), targets, plan.warning());
+                (int) plan.file().totalChunks(), plan.file().chunkSizeBytes(), targets, plan.warning(),
+                plan.file().dataShards(), plan.file().parityShards());
         writer.send(new Message("FILES_INIT_RESPONSE", gson.toJson(response)), null);
     }
 
@@ -202,8 +203,26 @@ public class CoordinatorConnection extends Thread {
         List<ChunkPlacements.Placement> placements = new ArrayList<>();
         ChunkLocations locations = coordinator.getChunkLocations();
 
-        for (String hash : coordinator.getFileChunks(request.fileId())) {
+        // Entries in order: per chunk its hash; for an erasure-coded file each chunk's hash (no
+        // holders: it only exists to verify the decoded data) is followed by its shards
+        List<String> entries = new ArrayList<>();
+        List<String> chunkHashes = coordinator.getFileChunks(request.fileId());
+        List<List<String>> shards = file.get().isErasureCoded()
+                ? coordinator.getFileShards(request.fileId()) : List.of();
+        for (int c = 0; c < chunkHashes.size(); c++) {
+            entries.add(chunkHashes.get(c));
+            if (file.get().isErasureCoded()) {
+                entries.addAll(shards.get(c));
+            }
+        }
+        for (int e = 0; e < entries.size(); e++) {
+            String hash = entries.get(e);
             List<Integer> indexes = new ArrayList<>();
+            boolean isChunkEntry = file.get().isErasureCoded() && e % (1 + file.get().totalShards()) == 0;
+            if (isChunkEntry) {
+                placements.add(new ChunkPlacements.Placement(hash, new int[0]));
+                continue;
+            }
             for (String nodeId : locations.nodesFor(hash)) {
                 if (indexes.size() == CoordinatorServer.MAX_HOLDERS_LISTED) {
                     break;
@@ -225,7 +244,7 @@ public class CoordinatorConnection extends Thread {
 
         FileMetadata f = file.get();
         FilesGetResponse response = new FilesGetResponse(f.fileId(), f.fileName(), f.totalSizeBytes(),
-                (int) f.totalChunks(), f.chunkSizeBytes(), nodeList);
+                (int) f.totalChunks(), f.chunkSizeBytes(), nodeList, f.dataShards(), f.parityShards());
         writer.send(new Message("FILES_GET_RESPONSE", gson.toJson(response)), ChunkPlacements.encode(placements));
     }
 

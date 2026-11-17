@@ -7,7 +7,9 @@ package com.leo.dfss.coordinator;
  * Only COMPLETE files can be downloaded. The ordered chunk hashes are stored separately and only
  * exist once the file is committed.
  *
- * @param copies how many copies of each of this file's chunks the cluster keeps
+ * @param copies       how many full copies of each chunk the cluster keeps (unused if erasure coded)
+ * @param dataShards   erasure coding: data shards per chunk (k); 0 = stored as full copies
+ * @param parityShards erasure coding: parity shards per chunk (m)
  */
 public record FileMetadata(String fileId,
                            String fileName,
@@ -15,7 +17,29 @@ public record FileMetadata(String fileId,
                            int chunkSizeBytes,
                            Status status,
                            long createdEpochMs,
-                           int copies) {
+                           int copies,
+                           int dataShards,
+                           int parityShards) {
+
+    /** A file stored with full copies. */
+    public FileMetadata(String fileId, String fileName, long totalSizeBytes, int chunkSizeBytes, Status status,
+                        long createdEpochMs, int copies) {
+        this(fileId, fileName, totalSizeBytes, chunkSizeBytes, status, createdEpochMs, copies, 0, 0);
+    }
+
+    public boolean isErasureCoded() {
+        return dataShards > 0;
+    }
+
+    /** @return shards per chunk (k + m), or 0 for a file stored with full copies */
+    public int totalShards() {
+        return dataShards + parityShards;
+    }
+
+    /** @return the length of chunk {@code index} (the last one may be short) */
+    public int chunkLength(long index) {
+        return (int) Math.min(chunkSizeBytes, totalSizeBytes - index * chunkSizeBytes);
+    }
 
     public enum Status {
         UPLOADING,

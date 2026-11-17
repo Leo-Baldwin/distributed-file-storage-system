@@ -69,10 +69,14 @@ public class DownloadOrchestratorClient {
                 List<NodeEndpoint> nodes = info.nodes() == null ? List.of() : info.nodes();
                 placements = ChunkPlacements.decode(coordinator.lastBody(), nodes.size());
             }
-            if (placements.size() != info.totalChunks()) {
-                throw new IOException("Coordinator listed " + placements.size() + " chunks, expected " + info.totalChunks());
+            int entriesPerChunk = 1 + info.dataShards() + info.parityShards();
+            if (placements.size() != info.totalChunks() * (info.dataShards() > 0 ? entriesPerChunk : 1)) {
+                throw new IOException("Coordinator listed " + placements.size() + " entries for "
+                        + info.totalChunks() + " chunks");
             }
-            long unheld = placements.stream().filter(p -> p.nodeIndexes().length == 0).count();
+            long unheld = info.dataShards() > 0
+                    ? unreadableStripes(placements, info.dataShards(), entriesPerChunk)
+                    : placements.stream().filter(p -> p.nodeIndexes().length == 0).count();
             if (unheld == 0 || System.currentTimeMillis() > deadline) {
                 break; // if chunks are still unheld, downloadChunk reports which one
             }
@@ -98,8 +102,19 @@ public class DownloadOrchestratorClient {
         Set<NodeEndpoint> failed = new HashSet<>();
         try {
             try (var out = Files.newOutputStream(tempPath)) {
-                for (ChunkPlacements.Placement p : placements) {
-                    out.write(downloadChunk(p, info.nodes(), sessions, failed));
+                if (info.dataShards() > 0) {
+                    com.leo.dfss.common.ReedSolomon rs =
+                            new com.leo.dfss.common.ReedSolomon(info.dataShards(), info.parityShards());
+                    int perChunk = 1 + rs.totalShards();
+                    for (int c = 0; c < info.totalChunks(); c++) {
+                        int chunkLen = (int) Math.min(info.chunkSizeBytes(), info.totalSizeBytes() - (long) c * info.chunkSizeBytes());
+                        out.write(decodeChunk(placements.subList(c * perChunk, (c + 1) * perChunk), rs, chunkLen,
+                                info.nodes(), sessions, failed));
+                    }
+                } else {
+                    for (ChunkPlacements.Placement p : placements) {
+                        out.write(downloadChunk(p, info.nodes(), sessions, failed));
+                    }
                 }
             }
             if (Files.size(tempPath) != info.totalSizeBytes()) {
@@ -115,6 +130,58 @@ public class DownloadOrchestratorClient {
 
         System.err.println("Download complete: " + outputPath.toAbsolutePath());
         return outputPath;
+    }
+
+    /** @return how many stripes have fewer than k shards with a known holder */
+    private static long unreadableStripes(List<ChunkPlacements.Placement> placements, int k, int perChunk) {
+        long unreadable = 0;
+        for (int c = 0; c < placements.size(); c += perChunk) {
+            int held = 0;
+            for (int s = c + 1; s < c + perChunk; s++) {
+                if (placements.get(s).nodeIndexes().length > 0) held++;
+            }
+            if (held < k) unreadable++;
+        }
+        return unreadable;
+    }
+
+    /**
+     * Fetches an erasure-coded chunk: data shards first (if they all arrive, no decoding is
+     * needed), then parity shards until k good shards are in hand, then decodes. Every shard is
+     * verified against its hash, and the decoded chunk against the chunk's own hash.
+     *
+     * @param group the chunk's entry (its hash) followed by its k + m shard entries
+     */
+    private byte[] decodeChunk(List<ChunkPlacements.Placement> group, com.leo.dfss.common.ReedSolomon rs,
+                               int chunkLen, List<NodeEndpoint> nodes,
+                               Map<NodeEndpoint, NodeSession> sessions, Set<NodeEndpoint> failed) throws IOException {
+        String chunkHash = group.get(0).hash();
+        byte[][] shards = new byte[rs.totalShards()][];
+        int have = 0;
+        for (int i = 0; i < rs.totalShards() && have < rs.dataShards(); i++) {
+            try {
+                shards[i] = downloadChunk(group.get(1 + i), nodes, sessions, failed);
+                have++;
+            } catch (IOException e) {
+                System.err.println("Shard " + i + " of chunk " + chunkHash + " unavailable; using parity");
+            }
+        }
+        if (have < rs.dataShards()) {
+            throw new IOException("Only " + have + " of the " + rs.dataShards()
+                    + " shards needed for chunk " + chunkHash + " are available");
+        }
+        boolean dataComplete = true;
+        for (int i = 0; i < rs.dataShards(); i++) {
+            dataComplete &= shards[i] != null;
+        }
+        if (!dataComplete) {
+            rs.reconstruct(shards);
+        }
+        byte[] chunk = rs.join(shards, chunkLen);
+        if (!com.leo.dfss.common.ChunkHashes.sha256Hex(chunk).equals(chunkHash)) {
+            throw new IOException("Decoded chunk failed its integrity check: " + chunkHash);
+        }
+        return chunk;
     }
 
     /**

@@ -356,6 +356,54 @@ public class NodeServer {
             }
         } else if (NodeTask.REPLICATE.equals(task.action()) && task.target() != null) {
             replicate(task);
+        } else if (NodeTask.RECONSTRUCT.equals(task.action()) && task.sources() != null) {
+            reconstruct(task);
+        }
+    }
+
+    /**
+     * Rebuilds a lost erasure-coded shard: fetches any k surviving shards of its stripe (each
+     * verified against its hash by {@link NodeSession#downloadChunk}), decodes, checks the result
+     * against the expected hash, and stores it here.
+     */
+    private void reconstruct(NodeTask task) {
+        try {
+            com.leo.dfss.common.ReedSolomon rs = new com.leo.dfss.common.ReedSolomon(task.dataShards(), task.parityShards());
+            if (task.shardIndex() < 0 || task.shardIndex() >= rs.totalShards()) {
+                return;
+            }
+            byte[][] shards = new byte[rs.totalShards()][];
+            int have = 0;
+            for (NodeTask.ShardSource source : task.sources()) {
+                if (have == rs.dataShards()) break;
+                int idx = source.shardIndex();
+                if (idx < 0 || idx >= rs.totalShards() || shards[idx] != null || !ChunkHashes.isValid(source.hash())) {
+                    continue;
+                }
+                try (NodeSession peer = NodeSession.open(source.node().host(), source.node().port())) {
+                    shards[idx] = peer.downloadChunk(source.hash());
+                    have++;
+                } catch (IOException e) {
+                    System.out.println("Rebuild of " + task.hash() + ": shard " + idx + " unavailable from "
+                            + source.node() + " (" + e.getMessage() + ")");
+                }
+            }
+            if (have < rs.dataShards()) {
+                System.out.println("Rebuild of " + task.hash() + " failed: only " + have + " of "
+                        + rs.dataShards() + " shards reachable");
+                return;
+            }
+            rs.reconstruct(shards);
+            byte[] rebuilt = shards[task.shardIndex()];
+            if (!ChunkHashes.sha256Hex(rebuilt).equals(task.hash())) {
+                System.out.println("Rebuild of " + task.hash() + " produced the wrong data; discarded");
+                return;
+            }
+            if (chunkStore.put(task.hash(), rebuilt)) {
+                unreportedChunks.add(task.hash());
+            }
+        } catch (IOException | RuntimeException e) {
+            System.out.println("Rebuild of " + task.hash() + " failed: " + e.getMessage());
         }
     }
 

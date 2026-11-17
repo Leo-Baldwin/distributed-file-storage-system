@@ -1,8 +1,9 @@
 package com.leo.dfss.protocol;
 
 /**
- * FILES_COMMIT (client → coordinator). The body is the file's ordered chunk hashes,
- * packed with {@link com.leo.dfss.common.ChunkHashes#pack}.
+ * FILES_COMMIT (client → coordinator). The body is the file's chunk hashes in order, packed with
+ * {@link com.leo.dfss.common.ChunkHashes#pack}. For an erasure-coded file, each chunk contributes
+ * 1 + k + m hashes: the chunk's own hash (used to verify the decoded data), then its shards' hashes.
  */
 public record FilesCommitRequest(String fileId) {
 }

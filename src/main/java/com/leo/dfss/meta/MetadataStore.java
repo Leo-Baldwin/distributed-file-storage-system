@@ -59,6 +59,16 @@ public final class MetadataStore implements AutoCloseable {
         }
     }
 
+    private static void addColumnIfMissing(Statement st, String table, String column, String type) throws SQLException {
+        try (ResultSet rs = st.executeQuery(
+                "SELECT 1 FROM pragma_table_info('" + table + "') WHERE name = '" + column + "'")) {
+            if (rs.next()) {
+                return;
+            }
+        }
+        st.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + type);
+    }
+
     private static void createSchema(Statement st) throws SQLException {
         st.execute("PRAGMA journal_mode=WAL");     // crash-safe, readers don't block the writer
         st.execute("PRAGMA synchronous=FULL");      // a committed file survives power loss
@@ -84,12 +94,19 @@ public final class MetadataStore implements AutoCloseable {
                     committed_ms INTEGER,
                     copies       INTEGER NOT NULL DEFAULT 3
                 )""");
-        // Databases created before per-file copy counts existed lack the column
-        try (ResultSet rs = st.executeQuery("SELECT 1 FROM pragma_table_info('files') WHERE name = 'copies'")) {
-            if (!rs.next()) {
-                st.execute("ALTER TABLE files ADD COLUMN copies INTEGER NOT NULL DEFAULT 3");
-            }
-        }
+        // Databases created by earlier versions lack these columns
+        addColumnIfMissing(st, "files", "copies", "INTEGER NOT NULL DEFAULT 3");
+        addColumnIfMissing(st, "files", "data_shards", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(st, "files", "parity_shards", "INTEGER NOT NULL DEFAULT 0");
+        st.execute("""
+                CREATE TABLE IF NOT EXISTS file_shards (
+                    file_id     TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
+                    chunk_index INTEGER NOT NULL,
+                    shard_index INTEGER NOT NULL,
+                    hash        TEXT NOT NULL,
+                    PRIMARY KEY (file_id, chunk_index, shard_index)
+                )""");
+        st.execute("CREATE INDEX IF NOT EXISTS file_shards_by_hash ON file_shards(hash)");
         st.execute("""
                 CREATE TABLE IF NOT EXISTS file_chunks (
                     file_id     TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
@@ -143,7 +160,8 @@ public final class MetadataStore implements AutoCloseable {
     /** Records a new file in the UPLOADING state. */
     public synchronized void insertFile(FileMetadata f) {
         try (PreparedStatement ps = db.prepareStatement(
-                "INSERT INTO files (file_id, name, size_bytes, chunk_size, status, created_ms, copies) VALUES (?, ?, ?, ?, ?, ?, ?)")) {
+                "INSERT INTO files (file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, parity_shards) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
             ps.setString(1, f.fileId());
             ps.setString(2, f.fileName());
             ps.setLong(3, f.totalSizeBytes());
@@ -151,6 +169,8 @@ public final class MetadataStore implements AutoCloseable {
             ps.setString(5, f.status().name());
             ps.setLong(6, f.createdEpochMs());
             ps.setInt(7, f.copies());
+            ps.setInt(8, f.dataShards());
+            ps.setInt(9, f.parityShards());
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new MetadataException("insertFile", e);
@@ -159,14 +179,16 @@ public final class MetadataStore implements AutoCloseable {
 
     public synchronized Optional<FileMetadata> getFile(String fileId) {
         try (PreparedStatement ps = db.prepareStatement(
-                "SELECT file_id, name, size_bytes, chunk_size, status, created_ms, copies FROM files WHERE file_id = ?")) {
+                "SELECT file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, parity_shards "
+                        + "FROM files WHERE file_id = ?")) {
             ps.setString(1, fileId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
                     return Optional.empty();
                 }
                 return Optional.of(new FileMetadata(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getInt(4),
-                        FileMetadata.Status.valueOf(rs.getString(5)), rs.getLong(6), rs.getInt(7)));
+                        FileMetadata.Status.valueOf(rs.getString(5)), rs.getLong(6), rs.getInt(7),
+                        rs.getInt(8), rs.getInt(9)));
             }
         } catch (SQLException e) {
             throw new MetadataException("getFile", e);
@@ -179,6 +201,18 @@ public final class MetadataStore implements AutoCloseable {
      * @return false if the file doesn't exist or isn't UPLOADING (so a file can only be committed once)
      */
     public synchronized boolean commitFile(String fileId, List<String> chunkHashes, long committedEpochMs) {
+        return commitFile(fileId, chunkHashes, null, committedEpochMs);
+    }
+
+    /**
+     * Atomically stores the file's chunk list (and, for an erasure-coded file, each chunk's shard
+     * hashes) and marks it COMPLETE.
+     *
+     * @param shardHashes per chunk, its k + m shard hashes in order; null for a file with full copies
+     * @return false if the file doesn't exist or isn't UPLOADING (so a file can only be committed once)
+     */
+    public synchronized boolean commitFile(String fileId, List<String> chunkHashes, List<List<String>> shardHashes,
+                                           long committedEpochMs) {
         try {
             db.setAutoCommit(false);
             try {
@@ -200,6 +234,22 @@ public final class MetadataStore implements AutoCloseable {
                         ps.addBatch();
                     }
                     ps.executeBatch();
+                }
+                if (shardHashes != null) {
+                    try (PreparedStatement ps = db.prepareStatement(
+                            "INSERT INTO file_shards (file_id, chunk_index, shard_index, hash) VALUES (?, ?, ?, ?)")) {
+                        for (int c = 0; c < shardHashes.size(); c++) {
+                            List<String> shards = shardHashes.get(c);
+                            for (int s = 0; s < shards.size(); s++) {
+                                ps.setString(1, fileId);
+                                ps.setInt(2, c);
+                                ps.setInt(3, s);
+                                ps.setString(4, shards.get(s));
+                                ps.addBatch();
+                            }
+                        }
+                        ps.executeBatch();
+                    }
                 }
                 db.commit();
                 return true;
@@ -241,7 +291,7 @@ public final class MetadataStore implements AutoCloseable {
              ResultSet rs = st.executeQuery("""
                      SELECT fc.hash, MAX(f.copies) FROM file_chunks fc
                      JOIN files f ON f.file_id = fc.file_id
-                     WHERE f.status = 'COMPLETE'
+                     WHERE f.status = 'COMPLETE' AND f.data_shards = 0
                      GROUP BY fc.hash""")) {
             while (rs.next()) {
                 required.put(rs.getString(1), rs.getInt(2));
@@ -250,6 +300,61 @@ public final class MetadataStore implements AutoCloseable {
             throw new MetadataException("loadRequiredCopies", e);
         }
         return required;
+    }
+
+    /** @return the committed file's shard hashes, per chunk in order (empty for a file with full copies) */
+    public synchronized List<List<String>> getFileShards(String fileId) {
+        List<List<String>> chunks = new ArrayList<>();
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT chunk_index, hash FROM file_shards WHERE file_id = ? ORDER BY chunk_index, shard_index")) {
+            ps.setString(1, fileId);
+            try (ResultSet rs = ps.executeQuery()) {
+                while (rs.next()) {
+                    int chunk = rs.getInt(1);
+                    while (chunks.size() <= chunk) {
+                        chunks.add(new ArrayList<>());
+                    }
+                    chunks.get(chunk).add(rs.getString(2));
+                }
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("getFileShards", e);
+        }
+        return chunks;
+    }
+
+    /** One erasure-coded chunk: its k + m shard hashes, in order. */
+    public record Stripe(String fileId, int chunkIndex, int dataShards, int parityShards, List<String> shardHashes) {
+    }
+
+    /** @return every stripe of every committed erasure-coded file, for the repair loop */
+    public synchronized List<Stripe> loadStripes() {
+        List<Stripe> stripes = new ArrayList<>();
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("""
+                     SELECT s.file_id, s.chunk_index, f.data_shards, f.parity_shards, s.hash
+                     FROM file_shards s JOIN files f ON f.file_id = s.file_id
+                     WHERE f.status = 'COMPLETE'
+                     ORDER BY s.file_id, s.chunk_index, s.shard_index""")) {
+            String file = null;
+            int chunk = -1, k = 0, m = 0;
+            List<String> hashes = null;
+            while (rs.next()) {
+                if (!rs.getString(1).equals(file) || rs.getInt(2) != chunk) {
+                    if (hashes != null) stripes.add(new Stripe(file, chunk, k, m, hashes));
+                    file = rs.getString(1);
+                    chunk = rs.getInt(2);
+                    k = rs.getInt(3);
+                    m = rs.getInt(4);
+                    hashes = new ArrayList<>();
+                }
+                hashes.add(rs.getString(5));
+            }
+            if (hashes != null) stripes.add(new Stripe(file, chunk, k, m, hashes));
+        } catch (SQLException e) {
+            throw new MetadataException("loadStripes", e);
+        }
+        return stripes;
     }
 
     @Override

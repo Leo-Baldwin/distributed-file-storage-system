@@ -152,6 +152,17 @@ The Coordinator hands out this work in its replies to Node heartbeats, so it nev
 
 **Watching it.** `dfs status` lists every host (`UP`, `DOWN` or `LOST`, with its chunk count and free space), counts chunks as healthy, under-replicated or unavailable, and shows repairs, rebalancing moves and surplus copies removed. It exits with code 2 if any chunk has no readable copy, so scripts can alert on it.
 
+### Erasure Coding
+
+As an alternative to full copies, a file can be stored with **Reed–Solomon erasure coding**: `dfs put --erasure 4+2`.
+
+- Each chunk is split into **k data shards plus m parity shards**, every shard on a **different machine**. Any k of the k + m shards rebuild the chunk, so **m machines can be lost**.
+- `4+2` survives 2 lost machines at **1.5×** storage. Full copies need 3× to survive the same.
+- **Reads** fetch the data shards first, and if they all arrive no decoding is needed. Otherwise parity shards are fetched until k good ones are in hand, and the chunk is decoded. Every shard is verified against its hash, and the decoded chunk against the chunk's own hash.
+- **Self-healing:** when a machine is lost, the replication engine asks a node on a machine holding no other shard of that stripe to fetch any k surviving shards, rebuild the missing one, verify it and store it. Stripes missing the most shards are rebuilt first.
+- The arithmetic is implemented from scratch (`common/ReedSolomon.java`): GF(2⁸) with polynomial 0x11D, and a systematic Vandermonde construction so data shards are stored as-is.
+- An erasure-coded upload needs k + m machines (failure domains) to be up, and is refused with a clear error otherwise.
+
 ### On-Disk Storage Layout
 
 Each Node stores chunks under their SHA-256 hash, two directory levels deep so no single directory grows too large:
@@ -178,7 +189,8 @@ src/main/java/com/leo/dfss/
 │   ├── StatusClient.java                  # Fetches cluster status
 │   └── NodeSession.java                   # One reusable connection to a Node (also used Node-to-Node)
 ├── common/
-│   └── ChunkHashes.java                   # SHA-256 chunk addresses and binary hash lists
+│   ├── ChunkHashes.java                   # SHA-256 chunk addresses and binary hash lists
+│   └── ReedSolomon.java                   # Erasure coding over GF(2^8), from scratch
 ├── config/
 │   ├── CoordinatorConfig.java             # Coordinator settings
 │   ├── NodeConfig.java                    # Node settings
@@ -227,7 +239,8 @@ src/test/java/com/leo/dfss/
 ├── client/
 │   └── SafeFileNameTest.java              # Server-supplied file names can't choose a path
 ├── common/
-│   └── ChunkHashesTest.java               # Hashing (known vector) and hash list packing
+│   ├── ChunkHashesTest.java               # Hashing (known vector) and hash list packing
+│   └── ReedSolomonTest.java               # Field arithmetic, a hand-computed vector, every erasure pattern
 ├── coordinator/
 │   ├── CommitTest.java                    # A file is never COMPLETE unless every chunk is held
 │   ├── FileMetadataTest.java              # Chunk count calculation
@@ -249,6 +262,7 @@ src/test/java/com/leo/dfss/
     ├── ContentAddressingTest.java         # Dedup, corrupted copies, Coordinator restart, empty files
     ├── NodeLifecycleTest.java             # Node IDs, registration and re-registration
     ├── ReplicationEngineTest.java         # Self-healing, scrubbing, rebalancing, quotas
+    ├── ErasureCodingTest.java             # k+m storage, losing machines, shard rebuilds, corruption
     └── DfsCliTest.java                    # The `dfs` command end to end
 ```
 
@@ -337,6 +351,21 @@ The test suite includes:
   - a returning host's surplus copies are removed
   - a new empty host takes over data until storage is balanced
   - a Node at its quota refuses data
+- **ReedSolomonTest**:
+  - the field reduces by 0x11D, and 2 generates every non-zero element
+  - inverses and distributivity
+  - a hand-computed 2+1 parity vector
+  - every possible loss of up to m shards for 4+2 and 6+3
+  - random losses for 10+4
+  - too many losses is an error, never wrong data
+- **ErasureCodingTest**:
+  - one shard per machine, at 1.5× storage
+  - a file is readable with 2 machines down
+  - lost shards are rebuilt on spare machines, proven by then losing two more originals and still reading the file
+  - corrupt shards are caught and decoded around
+  - too few machines is a clear error
+  - stripes survive a Coordinator restart
+  - `dfs put --erasure` works
 - **SurplusRemovalTest**: extra copies are removed from a duplicated domain first, otherwise from the fullest Node, and never while any holder is down.
 - **DfsCliTest**: `dfs put`, `dfs get` and `dfs status` end to end, and non-zero exit codes on bad input.
 
@@ -363,6 +392,7 @@ Every setting can be passed as a flag or as an environment variable. A flag wins
 | Hours between integrity scans | `node --scrub-interval-hours` | `DFS_SCRUB_INTERVAL_HOURS` | `6` (`0` disables) |
 | Upload chunk size | `put --chunk-size-kib` | `DFS_CHUNK_SIZE_KIB` | `4096` (4 MiB) |
 | Copies of an uploaded file | `put --copies` | | the cluster default |
+| Erasure coding instead of copies | `put --erasure K+M` | | off |
 
 Fixed limits:
 
@@ -383,7 +413,7 @@ Fixed limits:
 
 - **Single Coordinator** — The Coordinator's metadata survives restarts, but it lives on one host. If that host's disk is lost, the chunks on the Nodes can't be reassembled into files. Replicating the metadata across hosts is planned (Phases 4–5).
 - **No encryption** — Data is transmitted and stored in plaintext. No authentication or access control is implemented.
-- **Full copies only** — Redundancy uses full copies. Erasure coding, which gives the same protection for much less storage, is next on the roadmap.
+- **Planning scales with the number of chunks** — Each repair cycle re-examines every chunk and stripe. That's fine for a home cluster, but it will need an incremental index at around a million chunks.
 - **Unreferenced chunks aren't reclaimed** — Chunks from abandoned uploads stay on disk until garbage collection arrives (Phase 6).
 - **Sequential chunk downloads** — Chunks are downloaded one at a time rather than in parallel across replicas.
 

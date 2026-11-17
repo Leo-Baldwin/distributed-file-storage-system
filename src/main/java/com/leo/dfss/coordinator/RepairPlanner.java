@@ -1,5 +1,6 @@
 package com.leo.dfss.coordinator;
 
+import com.leo.dfss.meta.MetadataStore;
 import com.leo.dfss.protocol.NodeEndpoint;
 import com.leo.dfss.protocol.NodeTask;
 
@@ -108,6 +109,7 @@ public final class RepairPlanner {
         Map<String, Integer> newTasksPerNode = new HashMap<>();
 
         scheduleRepairs(states, newTasksPerNode, now);
+        scheduleShardRebuilds(newTasksPerNode, now);
         scheduleSurplusRemoval(states, newTasksPerNode, now);
         if (inFlight.isEmpty()) {
             scheduleRebalancing(now);
@@ -132,8 +134,15 @@ public final class RepairPlanner {
             else if (s.counted() < s.required()) under++;
             else healthy++;
         }
+        for (MetadataStore.Stripe stripe : coordinator.stripes()) {
+            StripeState s = stripeState(stripe, now);
+            if (s.live() < stripe.dataShards()) unavailable++;
+            else if (s.missing() > 0) under++;
+            else healthy++;
+        }
+        int total = states.size() + coordinator.stripes().size();
         synchronized (this) {
-            return new Health(states.size(), healthy, under, unavailable, inFlight.size(),
+            return new Health(total, healthy, under, unavailable, inFlight.size(),
                     repairsCompleted, movesCompleted, surplusRemoved, abandoned);
         }
     }
@@ -166,6 +175,92 @@ public final class RepairPlanner {
         }
     }
 
+    /** Per-stripe view: which shards are counted, which are readable now, and where. */
+    private record StripeState(MetadataStore.Stripe stripe, boolean[] counted, NodeInfo[] liveHolder,
+                               Set<String> holderIds, Set<String> countedDomains, int missing, int live) {
+    }
+
+    private StripeState stripeState(MetadataStore.Stripe stripe, long now) {
+        int n = stripe.shardHashes().size();
+        boolean[] counted = new boolean[n];
+        NodeInfo[] liveHolder = new NodeInfo[n];
+        Set<String> holderIds = new HashSet<>();
+        Set<String> countedDomains = new HashSet<>();
+        int missing = 0, live = 0;
+        for (int i = 0; i < n; i++) {
+            for (String id : coordinator.getChunkLocations().nodesFor(stripe.shardHashes().get(i))) {
+                holderIds.add(id);
+                NodeInfo node = coordinator.getNodes().get(id);
+                if (node == null) continue;
+                if (node.copiesCount(now, lostAfterMs)) {
+                    counted[i] = true;
+                    countedDomains.add(node.getFailureDomain());
+                }
+                if (node.getStatus() == NodeInfo.Status.UP && liveHolder[i] == null) {
+                    liveHolder[i] = node;
+                }
+            }
+            if (!counted[i]) missing++;
+            if (liveHolder[i] != null) live++;
+        }
+        return new StripeState(stripe, counted, liveHolder, holderIds, countedDomains, missing, live);
+    }
+
+    /**
+     * Rebuilds lost shards of erasure-coded stripes. A shard is lost once no counted node holds
+     * it; if at least k shards are readable, a node on a machine holding no other shard of the
+     * stripe is told to rebuild it from them. Stripes missing the most shards go first.
+     */
+    private void scheduleShardRebuilds(Map<String, Integer> newTasksPerNode, long now) {
+        List<StripeState> damaged = new ArrayList<>();
+        for (MetadataStore.Stripe stripe : coordinator.stripes()) {
+            StripeState s = stripeState(stripe, now);
+            if (s.missing() > 0 && s.live() >= stripe.dataShards()) {
+                damaged.add(s);
+            }
+        }
+        damaged.sort(Comparator.comparingInt(StripeState::missing).reversed());
+
+        for (StripeState s : damaged) {
+            MetadataStore.Stripe stripe = s.stripe();
+            // Shards of one stripe must stay on distinct machines, including ones being rebuilt
+            Set<String> excludedDomains = new HashSet<>(s.countedDomains());
+            for (String h : stripe.shardHashes()) {
+                InFlight f = inFlight.get(h);
+                NodeInfo t = f == null ? null : coordinator.getNodes().get(f.nodeId());
+                if (t != null) excludedDomains.add(t.getFailureDomain());
+            }
+            List<NodeTask.ShardSource> sources = new ArrayList<>();
+            for (int i = 0; i < s.liveHolder().length; i++) {
+                NodeInfo h = s.liveHolder()[i];
+                if (h != null) {
+                    sources.add(new NodeTask.ShardSource(i, stripe.shardHashes().get(i),
+                            new NodeEndpoint(h.getNodeId(), h.getHost(), h.getPort())));
+                }
+            }
+            for (int i = 0; i < s.counted().length; i++) {
+                String hash = stripe.shardHashes().get(i);
+                if (s.counted()[i] || inFlight.containsKey(hash)) {
+                    continue;
+                }
+                if (inFlight.size() >= MAX_IN_FLIGHT) {
+                    return;
+                }
+                NodeInfo target = coordinator.selectPlacement(1, excludedDomains, s.holderIds()).stream()
+                        .filter(n -> newTasksPerNode.getOrDefault(n.getNodeId(), 0) < MAX_NEW_TASKS_PER_NODE_PER_CYCLE)
+                        .findFirst().orElse(null);
+                if (target == null) {
+                    break; // no free machine for this stripe right now
+                }
+                enqueue(target.getNodeId(), NodeTask.reconstruct(hash, i, stripe.dataShards(), stripe.parityShards(),
+                        sources, taskTtlMs));
+                inFlight.put(hash, new InFlight(Kind.REPAIR, target.getNodeId(), now + TASK_TIMEOUT_MS, null));
+                newTasksPerNode.merge(target.getNodeId(), 1, Integer::sum);
+                excludedDomains.add(target.getFailureDomain());
+            }
+        }
+    }
+
     private void scheduleSurplusRemoval(List<ChunkState> states, Map<String, Integer> newTasksPerNode, long now) {
         if (now < noDeletesBeforeEpochMs) {
             return;
@@ -181,6 +276,9 @@ public final class RepairPlanner {
             //   it's the only extra protection there is);
             // - every holder is UP: never rely on a copy that might not come back;
             // - no other operation, and no recent DELETE, is pending for this chunk.
+            if (coordinator.isShard(s.hash())) {
+                continue; // an erasure-coded shard: copies of it are governed by its stripe, not here
+            }
             if (s.live().size() <= s.required() || liveDomains(s) < s.required()
                     || s.live().size() != s.holderIds().size()
                     || inFlight.containsKey(s.hash()) || deleteCooldownUntil.containsKey(s.hash())) {
@@ -244,8 +342,8 @@ public final class RepairPlanner {
             if (moves >= MAX_MOVES_PER_CYCLE) {
                 return;
             }
-            if (!required.containsKey(hash)) {
-                continue; // not part of a committed file
+            if (!required.containsKey(hash) || coordinator.isShard(hash)) {
+                continue; // not a fully-copied chunk of a committed file
             }
             Set<String> holders = coordinator.getChunkLocations().nodesFor(hash);
             if (holders.contains(emptiest.getNodeId()) || otherHolderInDomain(holders, fullest, emptiest)) {
