@@ -1,5 +1,6 @@
 package com.leo.dfss.meta;
 
+import com.leo.dfss.common.ChunkHashes;
 import com.leo.dfss.coordinator.FileMetadata;
 
 import java.nio.file.Files;
@@ -406,38 +407,68 @@ public final class MetadataStore implements AutoCloseable {
 
     // ---------------------------------------------------------------- catalog backup
 
-    /** @return every committed file, with its chunk and shard lists */
-    public synchronized List<CatalogSnapshot.FileEntry> exportCatalog() {
-        List<CatalogSnapshot.FileEntry> files = new ArrayList<>();
+    /** @return when the most recent file was committed (0 if none) */
+    public synchronized long maxCommittedEpochMs() {
         try (Statement st = db.createStatement();
-             ResultSet rs = st.executeQuery("""
-                     SELECT file_id, name, size_bytes, chunk_size, copies, data_shards, parity_shards, encrypted,
-                            manifest_mac, created_ms
-                     FROM files WHERE status = 'COMPLETE' ORDER BY file_id""")) {
-            while (rs.next()) {
-                String id = rs.getString(1);
-                files.add(new CatalogSnapshot.FileEntry(id, rs.getString(2), rs.getLong(3), rs.getInt(4), rs.getInt(5),
-                        rs.getInt(6), rs.getInt(7), rs.getInt(8) != 0, rs.getString(9), rs.getLong(10),
-                        null, null));
+             ResultSet rs = st.executeQuery("SELECT COALESCE(MAX(committed_ms), 0) FROM files WHERE status = 'COMPLETE'")) {
+            return rs.next() ? rs.getLong(1) : 0;
+        } catch (SQLException e) {
+            throw new MetadataException("maxCommittedEpochMs", e);
+        }
+    }
+
+    /** @return every committed file, with its chunk and shard lists (three queries in total) */
+    public synchronized List<CatalogSnapshot.FileEntry> exportCatalog() {
+        Map<String, List<String>> chunks = new HashMap<>();
+        Map<String, List<List<String>>> shards = new HashMap<>();
+        try (Statement st = db.createStatement()) {
+            try (ResultSet rs = st.executeQuery("""
+                    SELECT fc.file_id, fc.hash FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id
+                    WHERE f.status = 'COMPLETE' ORDER BY fc.file_id, fc.chunk_index""")) {
+                while (rs.next()) {
+                    chunks.computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(rs.getString(2));
+                }
             }
+            try (ResultSet rs = st.executeQuery("""
+                    SELECT s.file_id, s.chunk_index, s.hash FROM file_shards s JOIN files f ON f.file_id = s.file_id
+                    WHERE f.status = 'COMPLETE' ORDER BY s.file_id, s.chunk_index, s.shard_index""")) {
+                while (rs.next()) {
+                    List<List<String>> perChunk = shards.computeIfAbsent(rs.getString(1), k -> new ArrayList<>());
+                    int chunk = rs.getInt(2);
+                    while (perChunk.size() <= chunk) perChunk.add(new ArrayList<>());
+                    perChunk.get(chunk).add(rs.getString(3));
+                }
+            }
+            List<CatalogSnapshot.FileEntry> files = new ArrayList<>();
+            try (ResultSet rs = st.executeQuery("""
+                    SELECT file_id, name, size_bytes, chunk_size, copies, data_shards, parity_shards, encrypted,
+                           manifest_mac, created_ms
+                    FROM files WHERE status = 'COMPLETE' ORDER BY file_id""")) {
+                while (rs.next()) {
+                    String id = rs.getString(1);
+                    files.add(new CatalogSnapshot.FileEntry(id, rs.getString(2), rs.getLong(3), rs.getInt(4), rs.getInt(5),
+                            rs.getInt(6), rs.getInt(7), rs.getInt(8) != 0, rs.getString(9), rs.getLong(10),
+                            chunks.getOrDefault(id, List.of()), shards.getOrDefault(id, List.of())));
+                }
+            }
+            return files;
         } catch (SQLException e) {
             throw new MetadataException("exportCatalog", e);
         }
-        List<CatalogSnapshot.FileEntry> complete = new ArrayList<>(files.size());
-        for (CatalogSnapshot.FileEntry f : files) {
-            complete.add(new CatalogSnapshot.FileEntry(f.fileId(), f.name(), f.sizeBytes(), f.chunkSizeBytes(), f.copies(),
-                    f.dataShards(), f.parityShards(), f.encrypted(), f.manifestMac(), f.createdEpochMs(),
-                    getFileChunks(f.fileId()), f.dataShards() > 0 ? getFileShards(f.fileId()) : List.of()));
-        }
-        return complete;
     }
 
     /**
-     * Restores files from a catalog snapshot, as COMPLETE. Files already present are left alone.
+     * Restores files from a catalog backup, as COMPLETE. Files already present are left alone, so
+     * importing several backups merges them. The whole import is one transaction: if any entry
+     * is malformed, nothing is imported.
      *
      * @return number of files imported
+     * @throws IllegalArgumentException if an entry is malformed (nothing is imported)
      */
     public synchronized int importCatalog(List<CatalogSnapshot.FileEntry> files, long importedEpochMs) {
+        for (CatalogSnapshot.FileEntry f : files) {
+            validate(f);
+        }
         int imported = 0;
         try {
             db.setAutoCommit(false);
@@ -489,14 +520,37 @@ public final class MetadataStore implements AutoCloseable {
                 }
                 db.commit();
                 return imported;
-            } catch (SQLException e) {
-                db.rollback();
+            } catch (SQLException | RuntimeException e) {
+                db.rollback(); // any failure: nothing from this backup is kept
                 throw e;
             } finally {
                 db.setAutoCommit(true);
             }
         } catch (SQLException e) {
             throw new MetadataException("importCatalog", e);
+        }
+    }
+
+    /** Rejects malformed entries before anything is written: a backup is untrusted input. */
+    private static void validate(CatalogSnapshot.FileEntry f) {
+        if (f == null || f.fileId() == null || f.fileId().isBlank() || f.name() == null || f.name().isBlank()
+                || f.name().contains("/") || f.name().contains("\\") || f.sizeBytes() < 0 || f.chunkSizeBytes() <= 0
+                || f.copies() < 1 || f.dataShards() < 0 || f.parityShards() < 0 || f.chunkHashes() == null
+                || f.shardHashes() == null) {
+            throw new IllegalArgumentException("malformed catalog entry");
+        }
+        long chunks = FileMetadata.totalChunks(f.sizeBytes(), f.chunkSizeBytes());
+        if (f.chunkHashes().size() != chunks || !f.chunkHashes().stream().allMatch(ChunkHashes::isValid)) {
+            throw new IllegalArgumentException("catalog entry " + f.fileId() + " has a bad chunk list");
+        }
+        if (f.dataShards() > 0) {
+            int n = f.dataShards() + f.parityShards();
+            if (f.shardHashes().size() != chunks || f.shardHashes().stream()
+                    .anyMatch(s -> s == null || s.size() != n || !s.stream().allMatch(ChunkHashes::isValid))) {
+                throw new IllegalArgumentException("catalog entry " + f.fileId() + " has a bad shard list");
+            }
+        } else if (!f.shardHashes().isEmpty()) {
+            throw new IllegalArgumentException("catalog entry " + f.fileId() + " has unexpected shards");
         }
     }
 

@@ -12,7 +12,7 @@ public class NodeRegisterRequest {
     private long capacityBytes;
     private String failureDomain;
     private long freeBytes = -1; // -1 = unknown
-    private String catalogPointer; // newest catalog backup pointer this node holds (JSON), or null
+    private java.util.List<String> catalogPointers; // catalog backup pointers this node holds (JSON), newest first
     private int bodyLength = 0;
 
     public NodeRegisterRequest() {}
@@ -81,11 +81,11 @@ public class NodeRegisterRequest {
         this.freeBytes = freeBytes;
     }
 
-    public String getCatalogPointer() {
-        return catalogPointer;
+    public java.util.List<String> getCatalogPointers() {
+        return catalogPointers;
     }
 
-    public void setCatalogPointer(String catalogPointer) {
-        this.catalogPointer = catalogPointer;
+    public void setCatalogPointers(java.util.List<String> catalogPointers) {
+        this.catalogPointers = catalogPointers;
     }
 }

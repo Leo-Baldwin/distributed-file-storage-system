@@ -13,6 +13,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Random;
 import java.util.stream.Stream;
@@ -86,15 +87,95 @@ class CatalogBackupTest {
     }
 
     @Test
-    void withoutRecovery_anEmptyCoordinatorKnowsNoFiles() throws Exception {
-        // The control for the test above: the files really are gone with the Coordinator's data
+    void aReplacementStartedWithoutTheFlag_adoptsTheClustersCatalog_ratherThanOverwritingIt() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
-        String id = new UploadOrchestratorClient(client(keys)).uploadFile(randomFile("f.bin", 1000, 3));
+        Path f = randomFile("f.bin", 1000, 3);
+        String id = new UploadOrchestratorClient(client(keys)).uploadFile(f);
         backUpAndWaitForPointers(1);
-        cluster.replaceCoordinatorAfterLosingItsData(false);
+
+        cluster.replaceCoordinatorAfterLosingItsData(false); // operator forgot --recover-catalog
         cluster.awaitActiveNodes(2);
-        IOException e = assertThrows(IOException.class, () -> download(keys, id, "x"));
-        assertTrue(e.getMessage().contains("Unknown fileId"), e.getMessage());
+        Path g = randomFile("g.bin", 1000, 30);
+        String newId = new UploadOrchestratorClient(client(keys)).uploadFile(g);
+
+        // The old catalog is merged in, the new file kept, and the next backup holds both
+        TestCluster.awaitTrue(() -> {
+            try {
+                download(keys, id, "poll-" + System.nanoTime());
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
+        }, () -> "the cluster's catalog was not adopted");
+        cluster.coordinator.backUpCatalogNow();
+        backUpAndWaitForPointers(2);
+        cluster.replaceCoordinatorAfterLosingItsData(true);
+        TestCluster.awaitTrue(() -> !cluster.coordinator.isRecoveringCatalog(), () -> "not recovered");
+        assertArrayEquals(Files.readAllBytes(f), download(keys, id, "f"));
+        assertArrayEquals(Files.readAllBytes(g), download(keys, newId, "g"));
+    }
+
+    @Test
+    void aNodeWithANewerBackupThatRegistersLate_isStillMergedIn() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        Path a = randomFile("a.bin", 1000, 10);
+        String aId = new UploadOrchestratorClient(client(keys)).uploadFile(a);
+        backUpAndWaitForPointers(1);
+
+        // Two nodes go down; a new file and a newer backup reach only the third
+        NodeServer late = cluster.nodes.get(0);
+        cluster.nodes.get(1).shutdown();
+        cluster.nodes.get(2).shutdown();
+        TestCluster.awaitTrue(() -> cluster.coordinator.countActiveNodes() == 1, () -> "nodes not marked down");
+        Path b = randomFile("b.bin", 1000, 11);
+        String bId = new UploadOrchestratorClient(client(keys)).uploadFile(b, 1);
+        cluster.coordinator.backUpCatalogNow();
+        TestCluster.awaitTrue(() -> pointerGeneration(late) >= 2, () -> "newer pointer not delivered");
+
+        // The Coordinator is lost; the two older nodes return first and recovery completes
+        late.shutdown();
+        cluster.replaceCoordinatorAfterLosingItsData(true);
+        cluster.restartNode(cluster.nodes.get(1));
+        cluster.restartNode(cluster.nodes.get(2));
+        TestCluster.awaitTrue(() -> !cluster.coordinator.isRecoveringCatalog(), () -> "not recovered");
+        assertArrayEquals(Files.readAllBytes(a), download(keys, aId, "a"));
+
+        // Then the node holding the newest backup comes back: its newer files are merged in
+        cluster.restartNode(late);
+        TestCluster.awaitTrue(() -> {
+            try {
+                return Arrays.equals(Files.readAllBytes(b), download(keys, bId, "b-" + System.nanoTime()));
+            } catch (IOException e) {
+                return false;
+            }
+        }, () -> "the newer backup on the late node was never merged");
+    }
+
+    @Test
+    void filesCommittedJustBeforeARestart_areStillBackedUp() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
+        new UploadOrchestratorClient(client(keys)).uploadFile(randomFile("x.bin", 1000, 12));
+        backUpAndWaitForPointers(1);
+        Path y = randomFile("y.bin", 1000, 13);
+        String yId = new UploadOrchestratorClient(client(keys)).uploadFile(y);
+
+        cluster.restartCoordinator(); // before the next scheduled backup
+        cluster.awaitActiveNodes(2);
+        backUpAndWaitForPointers(2);
+
+        cluster.replaceCoordinatorAfterLosingItsData(true);
+        TestCluster.awaitTrue(() -> !cluster.coordinator.isRecoveringCatalog(), () -> "not recovered");
+        assertArrayEquals(Files.readAllBytes(y), download(keys, yId, "y"));
+    }
+
+    @Test
+    void recoveringWithNoBackupAnywhere_givesUpWithAWarning_ratherThanWaitingForever() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        cluster.replaceCoordinatorAfterLosingItsData(true);
+        TestCluster.awaitTrue(() -> !cluster.coordinator.isRecoveringCatalog(), () -> "still waiting forever");
+        // and it works normally afterwards
+        cluster.awaitActiveNodes(1);
+        assertNotNull(new UploadOrchestratorClient(client(keys)).uploadFile(randomFile("z.bin", 100, 14)));
     }
 
     @Test
@@ -104,14 +185,20 @@ class CatalogBackupTest {
         String id = new UploadOrchestratorClient(client(keys)).uploadFile(f);
         backUpAndWaitForPointers(1);
 
-        // Someone without the cluster token plants a "newer" pointer on one node
-        Path pointer = cluster.nodes.get(0).getDataDir().resolve("catalog-pointer.json");
-        String forged = Files.readString(pointer).replaceFirst("\"generation\":\\d+", "\"generation\":999");
-        Files.writeString(pointer, forged);
+        // Someone without the cluster token plants a "newer" pointer on one node's disk
+        Path pointers = cluster.nodes.get(0).getDataDir().resolve("catalog-pointers.json");
+        String forged = Files.readString(pointers).replaceFirst("generation\\\\\":\\d+", "generation\\\\\":999");
+        assertNotEquals(Files.readString(pointers), forged, "the forgery must actually change the file");
+        Files.writeString(pointers, forged);
 
         cluster.replaceCoordinatorAfterLosingItsData(true);
         TestCluster.awaitTrue(() -> !cluster.coordinator.isRecoveringCatalog(), () -> "catalog was never recovered");
         assertArrayEquals(Files.readAllBytes(f), download(keys, id, "f"));
+
+        // The targeted node isn't left stuck behind the forgery: it accepts the next genuine backup
+        new UploadOrchestratorClient(client(keys)).uploadFile(randomFile("after.bin", 1000, 40));
+        cluster.coordinator.backUpCatalogNow();
+        TestCluster.awaitTrue(() -> pointerGeneration(cluster.nodes.get(0)) >= 2, () -> "node stuck behind a forged pointer");
     }
 
     @Test

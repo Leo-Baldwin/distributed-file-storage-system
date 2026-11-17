@@ -249,7 +249,7 @@ public class NodeServer {
         request.setPort(serverSocket.getLocalPort());
         request.setCapacityBytes(diskSpace(true));
         request.setFreeBytes(diskSpace(false));
-        request.setCatalogPointer(readCatalogPointer()); // lets a replacement Coordinator find the catalog
+        request.setCatalogPointers(readCatalogPointers()); // lets a replacement Coordinator find the catalog
         request.setFailureDomain(config.failureDomain());
 
         writer.send(new Message("NODE_REGISTER", gson.toJson(request)), null);
@@ -364,46 +364,75 @@ public class NodeServer {
         }
     }
 
+    /** How many catalog backup pointers a node keeps (newest first). */
+    static final int POINTERS_KEPT = 3;
+
     private Path catalogPointerFile() {
-        return config.dataDir().resolve("catalog-pointer.json");
+        return config.dataDir().resolve("catalog-pointers.json");
     }
 
     /**
-     * Keeps the newest pointer to the Coordinator's catalog backup. If the Coordinator is ever
-     * lost, a replacement asks the nodes for these to find and restore the catalog.
+     * Keeps a pointer to a backup of the Coordinator's catalog, if it is valid (its tag checks
+     * out under the cluster token) and among the newest few. If the Coordinator is ever lost, a
+     * replacement collects these from the nodes to restore the catalog.
      */
     synchronized void storeCatalogPointer(String json) {
+        com.leo.dfss.common.CatalogPointer incoming = com.leo.dfss.common.CatalogPointer.fromJson(json);
+        if (incoming == null || !incoming.isValid(config.clusterToken())) {
+            System.out.println("Ignoring an invalid catalog pointer");
+            return;
+        }
+        List<com.leo.dfss.common.CatalogPointer> kept = validCatalogPointers();
+        if (kept.stream().anyMatch(p -> p.mac().equals(incoming.mac()))) {
+            return;
+        }
+        kept.add(incoming);
+        kept.sort(java.util.Comparator.comparingLong(com.leo.dfss.common.CatalogPointer::generation).reversed());
+        List<String> out = kept.stream().limit(POINTERS_KEPT).map(com.leo.dfss.common.CatalogPointer::toJson).toList();
         try {
-            long incoming = generationOf(json);
-            String existing = readCatalogPointer();
-            if (existing != null && generationOf(existing) >= incoming) {
-                return; // never go backwards
-            }
-            Path temp = Files.createTempFile(config.dataDir(), ".catalog-pointer-", ".tmp");
+            Path temp = Files.createTempFile(config.dataDir(), ".catalog-pointers-", ".tmp");
             try {
-                Files.writeString(temp, json);
+                Files.writeString(temp, gson.toJson(out));
                 Files.move(temp, catalogPointerFile(), java.nio.file.StandardCopyOption.REPLACE_EXISTING,
                         java.nio.file.StandardCopyOption.ATOMIC_MOVE);
             } finally {
                 Files.deleteIfExists(temp);
             }
-        } catch (IOException | RuntimeException e) {
+        } catch (IOException e) {
             System.out.println("Couldn't store catalog pointer: " + e.getMessage());
         }
     }
 
-    /** @return the catalog pointer this node holds (JSON), or null */
-    public String readCatalogPointer() {
+    /** The valid pointers this node holds, newest first. Damaged or forged entries are skipped. */
+    private synchronized List<com.leo.dfss.common.CatalogPointer> validCatalogPointers() {
+        List<com.leo.dfss.common.CatalogPointer> valid = new ArrayList<>();
         try {
-            return Files.exists(catalogPointerFile()) ? Files.readString(catalogPointerFile()) : null;
-        } catch (IOException e) {
-            return null;
+            if (!Files.exists(catalogPointerFile())) {
+                return valid;
+            }
+            String[] stored = gson.fromJson(Files.readString(catalogPointerFile()), String[].class);
+            for (String json : stored == null ? new String[0] : stored) {
+                com.leo.dfss.common.CatalogPointer p = com.leo.dfss.common.CatalogPointer.fromJson(json);
+                if (p != null && p.isValid(config.clusterToken())) {
+                    valid.add(p);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            System.out.println("Catalog pointer file unreadable (" + e.getMessage() + "); ignoring it");
         }
+        valid.sort(java.util.Comparator.comparingLong(com.leo.dfss.common.CatalogPointer::generation).reversed());
+        return valid;
     }
 
-    private static long generationOf(String json) {
-        com.google.gson.JsonObject o = gson.fromJson(json, com.google.gson.JsonObject.class);
-        return o.get("generation").getAsLong();
+    /** @return the valid catalog pointers this node holds (JSON), newest first */
+    public List<String> readCatalogPointers() {
+        return validCatalogPointers().stream().map(com.leo.dfss.common.CatalogPointer::toJson).toList();
+    }
+
+    /** @return the newest valid catalog pointer this node holds (JSON), or null */
+    public String readCatalogPointer() {
+        List<String> all = readCatalogPointers();
+        return all.isEmpty() ? null : all.get(0);
     }
 
     /**

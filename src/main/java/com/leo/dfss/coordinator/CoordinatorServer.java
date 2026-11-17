@@ -114,7 +114,9 @@ public class CoordinatorServer {
         }
         repairPlanner = new RepairPlanner(this, config.lostAfterMs(), config.taskTtlMs());
         catalogBackup = new CatalogBackup(this, store, config.clusterToken(), config.recoverCatalog(),
-                3 * config.sweepIntervalMs());
+                // settle: 3 sweeps; give up waiting for a backup: 60 sweeps (5 min by default), well
+                // beyond the time nodes take to notice a new Coordinator and re-register
+                config.catalogIntervalMs(), 3 * config.sweepIntervalMs(), 60 * config.sweepIntervalMs());
         for (String h : catalogBackup.currentChunks()) {
             requiredCopies.merge(h, CatalogBackup.COPIES, Math::max);
         }
@@ -268,18 +270,9 @@ public class CoordinatorServer {
     private void startCatalogBackups() {
         repairLoop.scheduleWithFixedDelay(() -> {
             try {
-                catalogBackup.maybeBackUp(); // no-op unless files changed since the last backup
+                catalogBackup.tick(); // merge reported backups; back up when due and changed
             } catch (RuntimeException e) {
-                System.out.println("Catalog backup failed: " + e);
-            }
-        }, config.catalogIntervalMs(), config.catalogIntervalMs(), TimeUnit.MILLISECONDS);
-        repairLoop.scheduleWithFixedDelay(() -> {
-            try {
-                if (catalogBackup.isRecovering()) {
-                    catalogBackup.maybeRecover();
-                }
-            } catch (RuntimeException e) {
-                System.out.println("Catalog recovery failed: " + e);
+                System.out.println("Catalog task failed: " + e);
             }
         }, config.sweepIntervalMs(), config.sweepIntervalMs(), TimeUnit.MILLISECONDS);
     }
@@ -294,9 +287,14 @@ public class CoordinatorServer {
         return catalogBackup.isRecovering();
     }
 
-    /** A node reported the newest catalog pointer it holds (only used while recovering). */
-    void offerCatalogPointer(String pointerJson) {
-        catalogBackup.offerPointer(pointerJson);
+    /** A node reported the catalog pointers it holds; unmerged valid ones are merged in. */
+    void offerCatalogPointers(List<String> pointerJsons) {
+        catalogBackup.offerPointers(pointerJsons);
+    }
+
+    /** Runs one round of catalog merging (tests and diagnostics; normally periodic). */
+    public void mergeReportedCatalogsNow() {
+        catalogBackup.tick();
     }
 
     /** The newest catalog backup's chunks replace the previous one's on the repair checklist. */
@@ -311,17 +309,23 @@ public class CoordinatorServer {
 
     /** After a catalog restore: rebuild everything derived from the metadata store. */
     void reloadCatalog() {
-        requiredCopies.clear();
-        requiredCopies.putAll(store.loadRequiredCopies());
+        // Additive: merging only adds files, and adding never removes anything a concurrent
+        // commit just registered
+        store.loadRequiredCopies().forEach((h, c) -> requiredCopies.merge(h, c, Math::max));
         for (String h : catalogBackup.currentChunks()) {
             requiredCopies.merge(h, CatalogBackup.COPIES, Math::max);
         }
-        List<MetadataStore.Stripe> loaded = store.loadStripes();
-        stripes.clear();
-        stripes.addAll(loaded);
-        shardHashes.clear();
-        for (MetadataStore.Stripe s : loaded) {
-            shardHashes.addAll(s.shardHashes());
+        synchronized (stripes) {
+            java.util.Set<String> present = new java.util.HashSet<>();
+            for (MetadataStore.Stripe s : stripes) present.add(s.fileId() + "#" + s.chunkIndex());
+            List<MetadataStore.Stripe> added = new ArrayList<>();
+            for (MetadataStore.Stripe s : store.loadStripes()) {
+                if (present.add(s.fileId() + "#" + s.chunkIndex())) {
+                    added.add(s);
+                    shardHashes.addAll(s.shardHashes());
+                }
+            }
+            stripes.addAll(added);
         }
     }
 
@@ -574,7 +578,9 @@ public class CoordinatorServer {
             added.add(new MetadataStore.Stripe(file.fileId(), c, file.dataShards(), file.parityShards(), shards.get(c)));
             shardHashes.addAll(shards.get(c));
         }
-        stripes.addAll(added); // one copy, not one per stripe
+        synchronized (stripes) {
+            stripes.addAll(added); // one copy, not one per stripe
+        }
         catalogBackup.markDirty();
         System.out.println("Committed " + file.fileName() + " (" + file.fileId() + "), " + shards.size()
                 + " chunk(s) as " + file.dataShards() + "+" + file.parityShards() + " stripes");

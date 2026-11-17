@@ -66,7 +66,10 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
 - **Catalog backup** (`coordinator/CatalogBackup`):
   - The Coordinator exports committed files (`MetadataStore.exportCatalog`), then gzips them and encrypts them with a token-derived key.
   - It stores the result as chunks (in `requiredCopies` at 3 copies) and hands each node a MAC'd pointer (`STORE_CATALOG_POINTER` task, saved as `<dataDir>/catalog-pointer.json`, never going backwards).
-  - `--recover-catalog` takes pointers from `NODE_REGISTER`, waits for them to settle, fetches, decrypts, then calls `importCatalog` and `reloadCatalog`.
+  - **Merge semantics:** every `NODE_REGISTER` carries the node's pointers (`common/CatalogPointer`, last 3, MAC-checked by nodes too). Any valid pointer not yet merged is fetched and *merged* (`importCatalog` is INSERT OR IGNORE, validated, all-or-nothing).
+  - No backup is taken while a pointer is pending, and new generations are numbered above the highest seen.
+  - `--recover-catalog` only adds a settle wait and a give-up warning (60 sweeps).
+  - Never reintroduce "pick one pointer" or "only listen while recovering": both lose files.
 - **Gzip hides plaintext from byte searches.** A "scan for the name" test proves nothing about compressed data. Check that it can't be decompressed or decrypted instead (see `CatalogBackupTest`).
 - **zsh doesn't split unquoted variables.** In manual runs, use `${=VAR}` for option lists.
 - **Mutation checks with Maven:** separate several test classes with **commas** (`-Dtest=A,B`). `+` only separates methods within one class (`A#m1+m2`). With `-Dsurefire.failIfNoSpecifiedTests=false`, a wrong pattern silently runs nothing and "passes".

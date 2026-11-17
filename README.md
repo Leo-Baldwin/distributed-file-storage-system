@@ -197,8 +197,12 @@ Two separate secrets protect the cluster:
 
 **Catalog backup and recovery.** The Coordinator's catalog (which chunks make up which file) is backed up into the cluster itself:
 - **Backup:** whenever files have changed (every 60 s by default), the catalog is compressed, encrypted with AES-256-GCM under a key derived from the cluster token, and stored as ordinary chunks. The replication engine keeps those chunks at 3 copies.
-- **Pointers:** every node holds a small authenticated pointer to the newest backup.
-- **Recovery:** if the Coordinator's machine is lost, start a replacement with an empty data directory and `--recover-catalog`. It collects pointers from the nodes, picks the newest valid one, and restores the catalog from the cluster.
+- **Pointers:** every node keeps authenticated pointers to the 3 newest backups, checking each pointer's tag with the cluster token.
+- **Merging, not choosing:** whenever a node registers, it reports its pointers, and the Coordinator **merges** any valid backup it hasn't seen yet. Merging only adds files, so restoring several backups, in any order, never loses anything:
+  - a node holding a newer backup that comes back late is still merged in;
+  - a replacement Coordinator started *without* the flag adopts the cluster's catalog instead of overwriting it;
+  - no backup is written while a reported one is still unmerged, and new backups are always numbered above anything seen.
+- **Recovery:** if the Coordinator's machine is lost, start a replacement with an empty data directory. `--recover-catalog` makes it wait for the nodes' reports to settle before merging, and warn clearly if no backup turns up within 5 minutes.
 - **Proof:** a test and a real-process drill delete the Coordinator's data completely and read every file back.
 - **What it reveals:** machines holding the token could read the catalog (sizes, which chunks belong together). Encrypted files' names stay encrypted under your data key, and each encrypted file's authenticated record is still checked on download.
 

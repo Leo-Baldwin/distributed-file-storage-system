@@ -276,8 +276,8 @@ public class CoordinatorConnection extends Thread {
         String sessionId = coordinator.registerNode(req.getNodeId(), host, req.getPort(),
                 req.getCapacityBytes(), req.getFreeBytes(), req.getFailureDomain());
 
-        if (sessionId != null) {
-            coordinator.offerCatalogPointer(req.getCatalogPointer());
+        if (sessionId != null && req.getCatalogPointers() != null) {
+            coordinator.offerCatalogPointers(req.getCatalogPointers());
         }
         ack.setStatus(sessionId != null ? "OK" : "ERROR");
         ack.setMessage(sessionId != null ? "Node registered" : "Registration failed (invalid fields)");

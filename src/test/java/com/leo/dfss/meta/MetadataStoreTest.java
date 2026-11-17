@@ -49,4 +49,27 @@ class MetadataStoreTest {
             assertFalse(store.commitFile("missing", List.of(), 3));
         }
     }
+
+    @Test
+    void importingABackup_isAllOrNothing_andRejectsMalformedEntries() {
+        String h = ChunkHashes.sha256Hex(new byte[]{7});
+        CatalogSnapshot.FileEntry good = new CatalogSnapshot.FileEntry("g", "a.bin", 4, 4, 3, 0, 0, true, "mac", 1,
+                List.of(h), List.of());
+        CatalogSnapshot.FileEntry badChunkList = new CatalogSnapshot.FileEntry("b", "b.bin", 10, 4, 3, 0, 0, true, "mac", 1,
+                List.of(h), List.of()); // 10 bytes in 4-byte chunks needs 3 hashes
+        CatalogSnapshot.FileEntry badShards = new CatalogSnapshot.FileEntry("s", "s.bin", 4, 4, 1, 2, 1, true, "mac", 1,
+                List.of(h), List.of(List.of(h, h))); // 2+1 needs 3 shard hashes
+        CatalogSnapshot.FileEntry badName = new CatalogSnapshot.FileEntry("n", "../evil", 4, 4, 3, 0, 0, true, "mac", 1,
+                List.of(h), List.of());
+
+        try (MetadataStore store = MetadataStore.open(tempDir.resolve("meta.db"))) {
+            for (CatalogSnapshot.FileEntry bad : List.of(badChunkList, badShards, badName)) {
+                assertThrows(IllegalArgumentException.class, () -> store.importCatalog(List.of(good, bad), 5));
+                assertTrue(store.getFile("g").isEmpty(), "nothing from a rejected backup is kept");
+            }
+            assertEquals(1, store.importCatalog(List.of(good), 5));
+            assertEquals(0, store.importCatalog(List.of(good), 6), "importing again merges: nothing new");
+            assertEquals(List.of(h), store.getFileChunks("g"));
+        }
+    }
 }

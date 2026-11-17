@@ -2,6 +2,7 @@ package com.leo.dfss.coordinator;
 
 import com.google.gson.Gson;
 import com.leo.dfss.client.NodeSession;
+import com.leo.dfss.common.CatalogPointer;
 import com.leo.dfss.common.ChunkHashes;
 import com.leo.dfss.crypto.ClusterToken;
 import com.leo.dfss.meta.CatalogSnapshot;
@@ -14,14 +15,18 @@ import javax.crypto.spec.SecretKeySpec;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HexFormat;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
@@ -29,30 +34,34 @@ import java.util.zip.GZIPOutputStream;
  * Keeps an encrypted backup of the Coordinator's catalog inside the cluster itself, so losing the
  * Coordinator's machine doesn't lose the map of which chunks make up which files.
  *
- * <b>Backup</b> (whenever files have changed, every {@code catalogIntervalMs}): export every
- * committed file → JSON → gzip → AES-256-GCM under a key derived from the cluster token → split
- * into chunks stored like any other data (and kept at 3 copies by the replication engine). Every
- * node is then handed a small <b>pointer</b>: the generation number and chunk hashes, with an
- * HMAC so only a cluster member could have made it. Nodes keep the newest pointer they've seen.
+ * <b>Backup</b>: when files have changed, every {@code catalogIntervalMs}, every committed file is
+ * exported → JSON → gzip → AES-256-GCM under a key derived from the cluster token → stored as
+ * chunks (kept at 3 copies by the replication engine). Every node is handed a signed
+ * {@link CatalogPointer} and keeps its last few.
  *
- * <b>Recovery</b> ({@code dfs coordinator --recover-catalog} with an empty data directory): nodes
- * send their pointers when they register; once new pointers stop arriving, the newest valid one
- * is chosen, its chunks are fetched from the nodes, decrypted and imported.
+ * <b>Merging, not choosing.</b> Nodes report their pointers whenever they register, to every
+ * Coordinator, always. Any valid pointer this Coordinator hasn't already merged is fetched and
+ * <i>merged</i> into the catalog. Merging only adds files, so restoring several generations, in
+ * any order, never loses anything:
+ * - a replacement Coordinator adopts the cluster's catalog even if started without
+ *   {@code --recover-catalog}, instead of overwriting it;
+ * - a node with a newer backup that registers late is still merged in;
+ * - no backup is taken while a reported pointer is still unmerged, and every new backup's
+ *   generation is above anything seen, so nodes never discard a pointer to unmerged data.
  *
- * <b>What it protects against:</b> outsiders without the cluster token learn nothing. Machines
- * holding the token could read the catalog, which reveals file sizes and which chunks belong
- * together, but encrypted files' names stay encrypted under the user's data key, and each
- * encrypted file's own manifest tag is still checked by clients on download, so forged entries
- * for encrypted files are rejected.
+ * {@code --recover-catalog} additionally waits for reports to settle before the first merge, and
+ * reports clearly if no backup is found in time.
+ *
+ * <b>What it reveals:</b> outsiders without the token learn nothing. Token holders could read the
+ * catalog (sizes, which chunks belong together); encrypted files' names stay encrypted under the
+ * user's data key and their manifest tags are still checked on download.
  */
 final class CatalogBackup {
 
-    /** Where the newest backup lives. */
-    record Pointer(long generation, long createdEpochMs, boolean encrypted, List<String> chunkHashes, String mac) {
-    }
-
     static final int PIECE_BYTES = 4 * 1024 * 1024;
     static final int COPIES = 3;
+    /** Largest catalog accepted when restoring (decompressed), to bound memory. */
+    static final long MAX_CATALOG_BYTES = 1L << 30;
     private static final String SETTING_GENERATION = "catalog.generation";
     private static final String SETTING_POINTER = "catalog.pointer";
     private static final Gson GSON = new Gson();
@@ -61,34 +70,50 @@ final class CatalogBackup {
     private final MetadataStore store;
     private final ClusterToken token;
     private final byte[] encryptionKey; // null without a cluster token (insecure clusters)
+    private final long intervalMs;
     private final long settleMs;
+    private final long giveUpMs;
+    private final long startedEpochMs = System.currentTimeMillis();
 
+    // Guarded by "this"; only the periodic tick does I/O, outside the lock
+    private volatile CatalogPointer current;
     private volatile boolean dirty;
-    private long generation;
-    private Pointer current;
-
-    // Recovery state
     private volatile boolean recovering;
-    private Pointer bestOffered;
+    private long generation;            // highest generation this Coordinator has created or merged
+    private long maxSeenGeneration;     // highest valid generation any node has reported
+    private final Set<String> known = new HashSet<>();               // macs of pointers merged or created
+    private final Map<String, CatalogPointer> pending = new HashMap<>(); // valid, not yet merged
+    private final Map<String, Long> pendingSince = new HashMap<>();
     private long lastNewPointerEpochMs;
+    private long lastBackupEpochMs = System.currentTimeMillis(); // first backup one interval after start
+    private boolean mergedAny;
 
-    CatalogBackup(CoordinatorServer coordinator, MetadataStore store, ClusterToken token, boolean recover, long settleMs) {
+    CatalogBackup(CoordinatorServer coordinator, MetadataStore store, ClusterToken token, boolean recover,
+                  long intervalMs, long settleMs, long giveUpMs) {
         this.coordinator = coordinator;
         this.store = store;
         this.token = token;
-        this.encryptionKey = token == null ? null : token.mac(bytes("dfs catalog encryption v1"));
+        this.encryptionKey = token == null ? null : token.mac("dfs catalog encryption v1".getBytes(StandardCharsets.UTF_8));
+        this.intervalMs = intervalMs;
         this.settleMs = settleMs;
+        this.giveUpMs = giveUpMs;
         String gen = store.getSetting(SETTING_GENERATION);
         this.generation = gen == null ? 0 : Long.parseLong(gen);
-        String pointer = store.getSetting(SETTING_POINTER);
-        this.current = pointer == null ? null : GSON.fromJson(pointer, Pointer.class);
+        this.maxSeenGeneration = generation;
+        this.current = CatalogPointer.fromJson(store.getSetting(SETTING_POINTER));
+        if (current != null) {
+            known.add(current.mac());
+        }
         this.recovering = recover;
-        this.dirty = !recover && current == null && !store.exportCatalog().isEmpty();
+        // Files committed after the last backup (e.g. just before a restart) must still be backed up
+        long lastCommit = store.maxCommittedEpochMs();
+        this.dirty = lastCommit > 0 && (current == null || lastCommit >= current.createdEpochMs());
     }
 
     /** Hashes of the current backup's chunks (kept at {@link #COPIES} copies by the repair loop). */
-    synchronized List<String> currentChunks() {
-        return current == null ? List.of() : current.chunkHashes();
+    List<String> currentChunks() {
+        CatalogPointer c = current;
+        return c == null ? List.of() : c.chunkHashes();
     }
 
     void markDirty() {
@@ -99,22 +124,135 @@ final class CatalogBackup {
         return recovering;
     }
 
-    // ------------------------------------------------------------------ backup
+    /** The newest pointer, handed to nodes as they register. Lock-free so registrations never wait. */
+    String currentPointerJson() {
+        CatalogPointer c = current;
+        return c == null ? null : c.toJson();
+    }
 
-    /** Takes a backup if the catalog changed since the last one. Called periodically. */
-    synchronized void maybeBackUp() {
-        if (!dirty || recovering) {
+    // ------------------------------------------------------------------ pointers reported by nodes
+
+    /** A node reported the pointers it holds. Valid ones not yet merged are queued for merging. */
+    synchronized void offerPointers(List<String> jsons) {
+        if (jsons == null) {
             return;
+        }
+        for (String json : jsons) {
+            CatalogPointer p = CatalogPointer.fromJson(json);
+            if (p == null || !p.isValid(token)) {
+                System.out.println("Catalog: ignoring an invalid pointer reported by a node");
+                continue;
+            }
+            maxSeenGeneration = Math.max(maxSeenGeneration, p.generation());
+            if (known.contains(p.mac()) || pending.containsKey(p.mac())) {
+                continue;
+            }
+            pending.put(p.mac(), p);
+            pendingSince.put(p.mac(), System.currentTimeMillis());
+            lastNewPointerEpochMs = System.currentTimeMillis();
+        }
+    }
+
+    // ------------------------------------------------------------------ periodic work
+
+    /** Merges reported backups, and takes a backup when one is due. Runs on one thread. */
+    void tick() {
+        long now = System.currentTimeMillis();
+        mergePending(now);
+        synchronized (this) {
+            if (recovering && !mergedAny && now - startedEpochMs > giveUpMs && pending.isEmpty()) {
+                recovering = false;
+                System.out.println("WARNING: --recover-catalog found no catalog backup on any node within "
+                        + (giveUpMs / 1000) + " s. Continuing with an empty catalog; backups reported later "
+                        + "will still be merged.");
+            }
+        }
+        if (now - lastBackupEpochMs >= intervalMs) {
+            maybeBackUp();
+        }
+    }
+
+    private void mergePending(long now) {
+        List<CatalogPointer> candidates;
+        synchronized (this) {
+            if (pending.isEmpty()) {
+                return;
+            }
+            // With --recover-catalog, let reports settle so the newest backups are merged first
+            if (recovering && now - lastNewPointerEpochMs < settleMs) {
+                return;
+            }
+            candidates = new ArrayList<>(pending.values());
+        }
+        candidates.sort(Comparator.comparingLong(CatalogPointer::generation).reversed());
+        for (CatalogPointer p : candidates) {
+            try {
+                int imported = merge(p);
+                synchronized (this) {
+                    pending.remove(p.mac());
+                    pendingSince.remove(p.mac());
+                    known.add(p.mac());
+                    generation = Math.max(generation, p.generation());
+                    store.putSetting(SETTING_GENERATION, Long.toString(generation));
+                    mergedAny = true;
+                    recovering = false;
+                    if (imported > 0) {
+                        dirty = true; // back up the merged union under a new, higher generation
+                    }
+                }
+                coordinator.reloadCatalog();
+                System.out.println("Catalog: merged backup generation " + p.generation() + " (" + imported
+                        + " file(s) added)");
+            } catch (IOException | RuntimeException e) {
+                synchronized (this) {
+                    Long since = pendingSince.get(p.mac());
+                    if (since != null && now - since > giveUpMs) {
+                        pending.remove(p.mac());
+                        pendingSince.remove(p.mac());
+                        System.out.println("WARNING: giving up on catalog backup generation " + p.generation()
+                                + " (" + e.getMessage() + "); its chunks may be on lost nodes");
+                    }
+                }
+            }
+        }
+    }
+
+    /** Fetches, decrypts and imports one backup. @return files added */
+    private int merge(CatalogPointer p) throws IOException {
+        ByteArrayOutputStream blob = new ByteArrayOutputStream();
+        for (String hash : p.chunkHashes()) {
+            blob.writeBytes(fetch(hash));
+        }
+        byte[] json = gunzip(open(blob.toByteArray(), p.encrypted()));
+        CatalogSnapshot snapshot = GSON.fromJson(new String(json, StandardCharsets.UTF_8), CatalogSnapshot.class);
+        if (snapshot == null || snapshot.generation() != p.generation() || snapshot.files() == null) {
+            throw new IOException("catalog contents don't match their pointer");
+        }
+        return store.importCatalog(snapshot.files(), System.currentTimeMillis());
+    }
+
+    /** Takes a backup if the catalog changed and every reported backup has been merged. */
+    void maybeBackUp() {
+        long gen;
+        synchronized (this) {
+            if (!dirty || recovering || !pending.isEmpty()) {
+                return; // never write a backup that could hide unmerged data
+            }
+            gen = Math.max(generation, maxSeenGeneration) + 1;
+            dirty = false;
         }
         List<NodeInfo> targets = coordinator.selectPlacement(COPIES);
         if (targets.isEmpty()) {
+            dirty = true;
             return;
         }
-        dirty = false;
+        lastBackupEpochMs = System.currentTimeMillis();
         try {
-            long gen = generation + 1;
             CatalogSnapshot snapshot = new CatalogSnapshot(gen, System.currentTimeMillis(), store.exportCatalog());
             byte[] blob = seal(gzip(GSON.toJson(snapshot).getBytes(StandardCharsets.UTF_8)));
+            if ((blob.length + PIECE_BYTES - 1) / PIECE_BYTES > CatalogPointer.MAX_CHUNKS) {
+                throw new IOException("catalog too large to back up (" + blob.length + " bytes)");
+            }
 
             List<String> hashes = new ArrayList<>();
             for (int off = 0; off < Math.max(1, blob.length); off += PIECE_BYTES) {
@@ -135,16 +273,18 @@ final class CatalogBackup {
                 hashes.add(hash);
             }
 
-            Pointer pointer = new Pointer(gen, snapshot.createdEpochMs(), encryptionKey != null, hashes, null);
-            pointer = new Pointer(gen, pointer.createdEpochMs(), pointer.encrypted(), hashes, mac(pointer));
+            CatalogPointer pointer = CatalogPointer.sign(token, gen, snapshot.createdEpochMs(), encryptionKey != null, hashes);
             List<String> previous = currentChunks();
-            generation = gen;
-            current = pointer;
+            synchronized (this) {
+                generation = Math.max(generation, gen);
+                known.add(pointer.mac());
+                current = pointer;
+            }
             store.putSetting(SETTING_GENERATION, Long.toString(gen));
-            store.putSetting(SETTING_POINTER, GSON.toJson(pointer));
+            store.putSetting(SETTING_POINTER, pointer.toJson());
             coordinator.catalogChunksChanged(previous, hashes);
 
-            String json = GSON.toJson(pointer);
+            String json = pointer.toJson();
             for (NodeInfo n : coordinator.getNodes().values()) {
                 if (n.getStatus() == NodeInfo.Status.UP) {
                     coordinator.enqueueTask(n.getNodeId(), NodeTask.storeCatalogPointer(json, coordinator.getConfig().taskTtlMs()));
@@ -155,68 +295,6 @@ final class CatalogBackup {
         } catch (IOException | RuntimeException e) {
             dirty = true; // try again next interval
             System.out.println("Catalog backup failed: " + e.getMessage());
-        }
-    }
-
-    /** Handing the newest pointer to a node that (re)registers keeps every node up to date. */
-    synchronized String currentPointerJson() {
-        return current == null ? null : GSON.toJson(current);
-    }
-
-    // ------------------------------------------------------------------ recovery
-
-    /** A node reported the newest pointer it holds. Only valid pointers are considered. */
-    synchronized void offerPointer(String json) {
-        if (json == null || !recovering) {
-            return;
-        }
-        Pointer p;
-        try {
-            p = GSON.fromJson(json, Pointer.class);
-        } catch (RuntimeException e) {
-            return;
-        }
-        if (p == null || p.chunkHashes() == null || p.chunkHashes().isEmpty()
-                || !p.chunkHashes().stream().allMatch(ChunkHashes::isValid) || !validMac(p)) {
-            System.out.println("Catalog recovery: ignoring an invalid pointer");
-            return;
-        }
-        if (bestOffered == null || p.generation() > bestOffered.generation()) {
-            bestOffered = p;
-            lastNewPointerEpochMs = System.currentTimeMillis();
-        }
-    }
-
-    /**
-     * Once pointers have stopped improving for a while and every chunk of the newest one is held
-     * by a node, fetches, decrypts and imports it. Called periodically while recovering.
-     */
-    synchronized void maybeRecover() {
-        if (!recovering || bestOffered == null || System.currentTimeMillis() - lastNewPointerEpochMs < settleMs) {
-            return;
-        }
-        Pointer p = bestOffered;
-        try {
-            ByteArrayOutputStream blob = new ByteArrayOutputStream();
-            for (String hash : p.chunkHashes()) {
-                blob.writeBytes(fetch(hash));
-            }
-            byte[] json = gunzip(open(blob.toByteArray(), p.encrypted()));
-            CatalogSnapshot snapshot = GSON.fromJson(new String(json, StandardCharsets.UTF_8), CatalogSnapshot.class);
-            if (snapshot == null || snapshot.generation() != p.generation()) {
-                throw new IOException("catalog contents don't match their pointer");
-            }
-            int imported = store.importCatalog(snapshot.files(), System.currentTimeMillis());
-            generation = p.generation();
-            current = p;
-            store.putSetting(SETTING_GENERATION, Long.toString(generation));
-            store.putSetting(SETTING_POINTER, GSON.toJson(p));
-            coordinator.reloadCatalog();
-            recovering = false;
-            System.out.println("Catalog recovered from the cluster: generation " + p.generation() + ", "
-                    + imported + " file(s) imported");
-        } catch (IOException | RuntimeException e) {
-            System.out.println("Catalog recovery: not yet possible (" + e.getMessage() + "); will retry");
         }
     }
 
@@ -246,7 +324,7 @@ final class CatalogBackup {
             new SecureRandom().nextBytes(nonce);
             Cipher gcm = Cipher.getInstance("AES/GCM/NoPadding");
             gcm.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(encryptionKey, "AES"), new GCMParameterSpec(128, nonce));
-            gcm.updateAAD(bytes("dfs-catalog-v1"));
+            gcm.updateAAD("dfs-catalog-v1".getBytes(StandardCharsets.UTF_8));
             byte[] ct = gcm.doFinal(plain);
             byte[] out = Arrays.copyOf(nonce, 12 + ct.length);
             System.arraycopy(ct, 0, out, 12, ct.length);
@@ -266,25 +344,11 @@ final class CatalogBackup {
         try {
             Cipher gcm = Cipher.getInstance("AES/GCM/NoPadding");
             gcm.init(Cipher.DECRYPT_MODE, new SecretKeySpec(encryptionKey, "AES"), new GCMParameterSpec(128, sealed, 0, 12));
-            gcm.updateAAD(bytes("dfs-catalog-v1"));
+            gcm.updateAAD("dfs-catalog-v1".getBytes(StandardCharsets.UTF_8));
             return gcm.doFinal(sealed, 12, sealed.length - 12);
         } catch (GeneralSecurityException e) {
             throw new IOException("catalog backup couldn't be decrypted (different cluster token, or tampered)", e);
         }
-    }
-
-    /** HMAC over everything in the pointer; without a token, a plain checksum (insecure clusters). */
-    private String mac(Pointer p) {
-        byte[] message = bytes("dfs-catalog-pointer-v1|" + p.generation() + "|" + p.createdEpochMs() + "|"
-                + p.encrypted() + "|" + String.join(",", p.chunkHashes()));
-        byte[] tag = token == null ? ChunkHashes.sha256Hex(message).getBytes(StandardCharsets.US_ASCII)
-                : token.mac(message);
-        return HexFormat.of().formatHex(tag);
-    }
-
-    private boolean validMac(Pointer p) {
-        if (p.mac() == null) return false;
-        return MessageDigest.isEqual(bytes(mac(p)), bytes(p.mac()));
     }
 
     private static byte[] gzip(byte[] data) throws IOException {
@@ -295,13 +359,14 @@ final class CatalogBackup {
         return out.toByteArray();
     }
 
+    /** Decompresses with a size limit, so a malicious backup can't exhaust memory. */
     private static byte[] gunzip(byte[] data) throws IOException {
-        try (GZIPInputStream gz = new GZIPInputStream(new ByteArrayInputStream(data))) {
-            return gz.readAllBytes();
+        try (InputStream gz = new GZIPInputStream(new ByteArrayInputStream(data))) {
+            byte[] out = gz.readNBytes((int) Math.min(Integer.MAX_VALUE - 8, MAX_CATALOG_BYTES + 1));
+            if (out.length > MAX_CATALOG_BYTES) {
+                throw new IOException("catalog backup is larger than " + MAX_CATALOG_BYTES + " bytes");
+            }
+            return out;
         }
-    }
-
-    private static byte[] bytes(String s) {
-        return s.getBytes(StandardCharsets.UTF_8);
     }
 }
