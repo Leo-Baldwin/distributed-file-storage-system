@@ -99,6 +99,7 @@ public final class MetadataStore implements AutoCloseable {
         addColumnIfMissing(st, "files", "data_shards", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(st, "files", "parity_shards", "INTEGER NOT NULL DEFAULT 0");
         addColumnIfMissing(st, "files", "encrypted", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(st, "files", "manifest_mac", "TEXT");
         st.execute("""
                 CREATE TABLE IF NOT EXISTS file_shards (
                     file_id     TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
@@ -203,7 +204,12 @@ public final class MetadataStore implements AutoCloseable {
      * @return false if the file doesn't exist or isn't UPLOADING (so a file can only be committed once)
      */
     public synchronized boolean commitFile(String fileId, List<String> chunkHashes, long committedEpochMs) {
-        return commitFile(fileId, chunkHashes, null, committedEpochMs);
+        return commitFile(fileId, chunkHashes, null, null, committedEpochMs);
+    }
+
+    public synchronized boolean commitFile(String fileId, List<String> chunkHashes, List<List<String>> shardHashes,
+                                           long committedEpochMs) {
+        return commitFile(fileId, chunkHashes, shardHashes, null, committedEpochMs);
     }
 
     /**
@@ -214,14 +220,16 @@ public final class MetadataStore implements AutoCloseable {
      * @return false if the file doesn't exist or isn't UPLOADING (so a file can only be committed once)
      */
     public synchronized boolean commitFile(String fileId, List<String> chunkHashes, List<List<String>> shardHashes,
-                                           long committedEpochMs) {
+                                           String manifestMac, long committedEpochMs) {
         try {
             db.setAutoCommit(false);
             try {
                 try (PreparedStatement ps = db.prepareStatement(
-                        "UPDATE files SET status = 'COMPLETE', committed_ms = ? WHERE file_id = ? AND status = 'UPLOADING'")) {
+                        "UPDATE files SET status = 'COMPLETE', committed_ms = ?, manifest_mac = ? "
+                                + "WHERE file_id = ? AND status = 'UPLOADING'")) {
                     ps.setLong(1, committedEpochMs);
-                    ps.setString(2, fileId);
+                    ps.setString(2, manifestMac);
+                    ps.setString(3, fileId);
                     if (ps.executeUpdate() != 1) {
                         db.rollback();
                         return false;
@@ -302,6 +310,18 @@ public final class MetadataStore implements AutoCloseable {
             throw new MetadataException("loadRequiredCopies", e);
         }
         return required;
+    }
+
+    /** @return the client's manifest tag for a committed encrypted file, or null */
+    public synchronized String getManifestMac(String fileId) {
+        try (PreparedStatement ps = db.prepareStatement("SELECT manifest_mac FROM files WHERE file_id = ?")) {
+            ps.setString(1, fileId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString(1) : null;
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("getManifestMac", e);
+        }
     }
 
     /** @return the committed file's shard hashes, per chunk in order (empty for a file with full copies) */

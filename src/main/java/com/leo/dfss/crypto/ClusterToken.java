@@ -4,8 +4,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.SecureRandom;
 import java.util.HexFormat;
 
@@ -50,25 +48,11 @@ public final class ClusterToken {
 
     /** Writes the token as hex, readable only by its owner. Never overwrites an existing file. */
     public void save(Path file) throws IOException {
-        if (Files.exists(file)) {
-            throw new IOException("Token file already exists: " + file + " (refusing to overwrite it)");
-        }
-        Path parent = file.toAbsolutePath().getParent();
-        Files.createDirectories(parent);
-        Path temp = Files.createTempFile(parent, ".dfs-token-", ".tmp");
-        try {
-            try {
-                Files.setPosixFilePermissions(temp, PosixFilePermissions.fromString("rw-------"));
-            } catch (UnsupportedOperationException ignored) {
-            }
-            Files.writeString(temp, HexFormat.of().formatHex(secret) + "\n", StandardCharsets.US_ASCII);
-            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE);
-        } finally {
-            Files.deleteIfExists(temp);
-        }
+        SecretFiles.createNew(file, HexFormat.of().formatHex(secret) + "\n");
     }
 
     public static ClusterToken load(Path file) throws IOException {
+        SecretFiles.warnIfExposed(file);
         String hex = Files.readString(file, StandardCharsets.US_ASCII).strip();
         try {
             return new ClusterToken(HexFormat.of().parseHex(hex));

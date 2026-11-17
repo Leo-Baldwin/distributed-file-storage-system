@@ -84,6 +84,42 @@ public final class ChunkCipher {
         return new String(open(keys.nameKey(), sealed, NAME_AAD), StandardCharsets.UTF_8);
     }
 
+    /**
+     * Authenticates everything about a file that the Coordinator stores and a malicious one could
+     * change: its ID, (encrypted) name, size, layout and the exact ordered list of chunk (and shard)
+     * hashes. Computed by the uploading client and checked by the downloading client before any
+     * data is written, so chunks can't be reordered, spliced in from another file, or have their
+     * names swapped, even though each chunk on its own would still decrypt.
+     *
+     * @return the tag as hex
+     */
+    public String manifestMac(String fileId, String storedName, long sizeBytes, int chunkSizeBytes,
+                              int dataShards, int parityShards, java.util.List<String> hashes) {
+        StringBuilder m = new StringBuilder("dfs-manifest-v1\n")
+                .append(fileId).append('\n').append(storedName).append('\n')
+                .append(sizeBytes).append('\n').append(chunkSizeBytes).append('\n')
+                .append(dataShards).append('\n').append(parityShards).append('\n');
+        for (String h : hashes) {
+            m.append(h).append(',');
+        }
+        try {
+            return java.util.HexFormat.of().formatHex(Hkdf.hmac(keys.manifestKey(), m.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Constant-time check of a manifest tag. */
+    public boolean verifyManifest(String expectedHex, String fileId, String storedName, long sizeBytes, int chunkSizeBytes,
+                                  int dataShards, int parityShards, java.util.List<String> hashes) {
+        if (expectedHex == null) {
+            return false;
+        }
+        String actual = manifestMac(fileId, storedName, sizeBytes, chunkSizeBytes, dataShards, parityShards, hashes);
+        return java.security.MessageDigest.isEqual(actual.getBytes(StandardCharsets.US_ASCII),
+                expectedHex.getBytes(StandardCharsets.US_ASCII));
+    }
+
     private static byte[] seal(byte[] key, byte[] nonce, byte[] plaintext, byte[] aad) throws GeneralSecurityException {
         Cipher gcm = Cipher.getInstance("AES/GCM/NoPadding");
         gcm.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(TAG_BYTES * 8, nonce));

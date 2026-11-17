@@ -176,6 +176,8 @@ Two separate secrets protect the cluster:
 - Each chunk is encrypted with **AES-256-GCM** before it leaves your machine, and file names are encrypted too. Hosts only ever store ciphertext.
 - Chunk encryption is deterministic: the nonce is derived from the content. The same content under the same key therefore encrypts identically, and **deduplication still works**. The trade-off is that someone with access to the stored data can see that two chunks are identical, never what they contain.
 - Downloads verify every chunk's hash, then decrypt. GCM authentication rejects a wrong key or modified data.
+- **Each file carries an authenticated record.** The uploading client computes a keyed checksum (an HMAC, under a fourth derived key) over the file's ID, encrypted name, size, layout and ordered chunk hashes. The downloading client checks it before writing anything, so a tampering Coordinator can't reorder chunks, splice in chunks from another file or swap names, even though each chunk would still decrypt.
+- A client holding keys refuses unencrypted files unless given `--allow-unencrypted`, so a planted plaintext file can't stand in for one of yours.
 - The tests prove the claim by uploading a file with a recognisable name and contents, then scanning every byte the cluster stored: node chunk stores and the Coordinator's SQLite database and WAL. No plaintext appears.
 
 **Keys.**
@@ -188,12 +190,13 @@ Two separate secrets protect the cluster:
 - Each side proves with HMAC-SHA256 that it holds the cluster token, without sending it.
 - Fresh random challenges make a recorded exchange useless.
 - Clients check the server's proof as well, so an impostor server is rejected.
-- Unauthenticated peers get an error and are disconnected.
+- Unauthenticated peers get an error and are disconnected. Before authenticating, a peer may send only one small message, must finish within one overall 10-second deadline, and at most 64 such peers may be pending, so tokenless peers can't exhaust memory or threads.
+- **Every later message is authenticated too.** Both sides derive per-direction session keys from the token and the handshake's challenges, and every message carries an HMAC over its sequence number, header and body. Someone on the network path can't inject, alter, replay or reorder messages after the handshake, and relaying a handshake gains them nothing.
 
 `dfs cluster-token --out FILE` creates the token. The Coordinator and Nodes refuse to start without one unless given `--insecure-no-auth`.
 
 **Not covered yet:**
-- Connections are authenticated but not encrypted. File data is already encrypted, but chunk hashes, sizes and control messages are visible on the network. Run the cluster over WireGuard or Tailscale for network privacy (Phase 7).
+- Connections are authenticated (every message) but not encrypted. File data is already encrypted, but chunk hashes, sizes and control messages are visible on the network. Run the cluster over WireGuard or Tailscale for network privacy (Phase 7).
 - The Coordinator's metadata still lives on one host (Phase 5).
 
 ### On-Disk Storage Layout
@@ -437,6 +440,7 @@ Every setting can be passed as a flag or as an environment variable. A flag wins
 | Encryption key file | `--key-file` (init, put, get) | `DFS_KEY_FILE` | `~/.config/dfs/key` |
 | Passphrase | `--passphrase-file` (init, put, get) | `DFS_PASSPHRASE_FILE`, or `DFS_PASSPHRASE` | asked in the terminal |
 | Upload without encryption | `put --no-encryption` | | off |
+| Download a file stored without encryption | `get --allow-unencrypted` | | off |
 | Erasure coding instead of copies | `put --erasure K+M` | | off |
 
 Fixed limits:
@@ -457,7 +461,7 @@ Fixed limits:
 ### Current Limitations
 
 - **Single Coordinator** — The Coordinator's metadata survives restarts, but it lives on one host. If that host's disk is lost, the chunks on the Nodes can't be reassembled into files. Replicating the metadata across hosts is planned (Phases 4–5).
-- **Connections aren't encrypted** — They're authenticated, and file data is encrypted before it's sent, but chunk hashes, sizes and control messages are visible on the network. Use WireGuard or Tailscale (Phase 7).
+- **Connections aren't encrypted** — Every message is authenticated, and file data is encrypted before it's sent, but chunk hashes, sizes and control messages are visible on the network. Use WireGuard or Tailscale (Phase 7).
 - **Planning scales with the number of chunks** — Each repair cycle re-examines every chunk and stripe. That's fine for a home cluster, but it will need an incremental index at around a million chunks.
 - **Clients are trusted** — The Coordinator doesn't check that an erasure-coded stripe really encodes its chunk. Any client holding the cluster token can commit, so a buggy client could commit a stripe that can't be decoded. Downloads would still never return wrong data (every decoded chunk is verified), but rebuilds of that stripe would keep failing.
 - **Extra shard copies aren't cleaned up** — If a lost machine returns after its shards were rebuilt elsewhere, both copies are kept. That costs storage, not safety.

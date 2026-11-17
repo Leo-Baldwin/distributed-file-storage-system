@@ -173,7 +173,7 @@ public class CoordinatorConnection extends Thread {
         }
 
         List<String> hashes = ChunkHashes.unpack(body);
-        CoordinatorServer.CommitOutcome outcome = coordinator.commitFile(request.fileId(), hashes);
+        CoordinatorServer.CommitOutcome outcome = coordinator.commitFile(request.fileId(), hashes, request.manifestMac());
 
         FilesCommitAck ack = new FilesCommitAck(request.fileId(), outcome.status(), outcome.message(),
                 outcome.missingChunks());
@@ -248,7 +248,8 @@ public class CoordinatorConnection extends Thread {
 
         FileMetadata f = file.get();
         FilesGetResponse response = new FilesGetResponse(f.fileId(), f.fileName(), f.totalSizeBytes(),
-                (int) f.totalChunks(), f.chunkSizeBytes(), nodeList, f.dataShards(), f.parityShards(), f.encrypted());
+                (int) f.totalChunks(), f.chunkSizeBytes(), nodeList, f.dataShards(), f.parityShards(), f.encrypted(),
+                coordinator.getManifestMac(f.fileId()));
         writer.send(new Message("FILES_GET_RESPONSE", gson.toJson(response)), ChunkPlacements.encode(placements));
     }
 

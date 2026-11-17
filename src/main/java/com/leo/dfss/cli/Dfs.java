@@ -196,6 +196,7 @@ public final class Dfs {
      */
     static char[] readPassphrase(String prompt, boolean confirm, Path passphraseFile) throws java.io.IOException {
         if (passphraseFile != null) {
+            com.leo.dfss.crypto.SecretFiles.warnIfExposed(passphraseFile);
             String line = java.nio.file.Files.readAllLines(passphraseFile).stream().findFirst().orElse("");
             return line.strip().toCharArray();
         }
@@ -370,7 +371,15 @@ public final class Dfs {
 
         @Override
         public Integer call() throws Exception {
-            UploadOrchestratorClient client = new UploadOrchestratorClient(toConfigWithKeys());
+            ClientConfig config = toConfigWithKeys();
+            try {
+                return upload(new UploadOrchestratorClient(config));
+            } finally {
+                if (config.keys() != null) config.keys().destroy(); // don't leave key material in memory
+            }
+        }
+
+        private Integer upload(UploadOrchestratorClient client) {
             int k = 0, m = 0;
             if (erasure != null) {
                 String[] parts = erasure.split("\\+");
@@ -403,9 +412,19 @@ public final class Dfs {
                 defaultValue = ".")
         Path outputDir;
 
+        @Option(names = "--allow-unencrypted",
+                description = "Also download files that were stored without encryption (their integrity can't be "
+                        + "checked with your key).")
+        boolean allowUnencrypted;
+
         @Override
         public Integer call() throws Exception {
-            new DownloadOrchestratorClient(toConfigWithKeys()).downloadFile(fileId, outputDir);
+            ClientConfig config = toConfigWithKeys();
+            try {
+                new DownloadOrchestratorClient(config, allowUnencrypted).downloadFile(fileId, outputDir);
+            } finally {
+                if (config.keys() != null) config.keys().destroy();
+            }
             return 0;
         }
     }

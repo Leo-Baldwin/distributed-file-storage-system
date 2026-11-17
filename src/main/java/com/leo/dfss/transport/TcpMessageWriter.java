@@ -26,6 +26,36 @@ public class TcpMessageWriter {
 
     private final DataOutputStream out;
 
+    private javax.crypto.Mac mac;   // null until the handshake has established a session key
+    private long sequence;          // number of authenticated messages sent so far
+
+    /** From now on every message carries HMAC-SHA256(sessionKey, sequence | header | body). */
+    public void enableMac(byte[] sessionKey) {
+        this.mac = newMac(sessionKey);
+        this.sequence = 0;
+    }
+
+    static javax.crypto.Mac newMac(byte[] key) {
+        try {
+            javax.crypto.Mac m = javax.crypto.Mac.getInstance("HmacSHA256");
+            m.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
+            return m;
+        } catch (java.security.GeneralSecurityException e) {
+            throw new IllegalStateException("HMAC-SHA256 is required by every Java platform", e);
+        }
+    }
+
+    /** The tag for a message at position {@code sequence}: binds it to its place in the stream. */
+    static byte[] tag(javax.crypto.Mac mac, long sequence, byte[] headerBytes, byte[] body) {
+        mac.reset();
+        mac.update(java.nio.ByteBuffer.allocate(12).putLong(sequence).putInt(headerBytes.length).array());
+        mac.update(headerBytes);
+        if (body != null) {
+            mac.update(body);
+        }
+        return mac.doFinal();
+    }
+
     /**
      * Creates a writer that sends framed messages to the given OutputStream.
      *
@@ -43,7 +73,7 @@ public class TcpMessageWriter {
      * @param body   optional binary payload (may be null)
      * @throws IOException if writing to the stream fails
      */
-    public void send(Message header, byte[] body) throws IOException {
+    public synchronized void send(Message header, byte[] body) throws IOException {
         if (header == null) {
             throw new IllegalArgumentException("Header cannot be null");
         }
@@ -74,6 +104,11 @@ public class TcpMessageWriter {
         // 4) Write optional binary body bytes (if present)
         if (bodyLength > 0) {
             out.write(body);
+        }
+
+        // 4b) With a session key, append the authentication tag
+        if (mac != null) {
+            out.write(tag(mac, sequence++, headerBytes, bodyLength > 0 ? body : null));
         }
 
         // 5) Flush stream to ensure all framed bytes are transmitted

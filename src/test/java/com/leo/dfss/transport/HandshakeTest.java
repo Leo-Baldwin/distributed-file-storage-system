@@ -108,4 +108,45 @@ class HandshakeTest {
             assertFalse(server.get(5, TimeUnit.SECONDS));
         }
     }
+
+    @Test
+    void anImpostorEchoingTheClientsOwnProof_isRejected() throws Exception {
+        // Without distinct "client"/"server" labels, a server could just reflect the client's proof
+        try (ServerSocket listener = new ServerSocket(0)) {
+            CompletableFuture<Void> impostor = CompletableFuture.runAsync(() -> {
+                try (Socket s = listener.accept()) {
+                    TcpMessageReader r = new TcpMessageReader(s.getInputStream());
+                    TcpMessageWriter w = new TcpMessageWriter(s.getOutputStream());
+                    w.send(new Message("WELCOME", "{\"challenge\":\"" + "cd".repeat(32) + "\"}"), null);
+                    String auth = r.read().getHeader().getData();
+                    String clientProof = new com.google.gson.Gson().fromJson(auth, com.google.gson.JsonObject.class)
+                            .get("proof").getAsString();
+                    w.send(new Message("AUTH_OK", "{\"proof\":\"" + clientProof + "\"}"), null);
+                    r.read();
+                } catch (IOException ignored) {
+                }
+            });
+            IOException e = assertThrows(IOException.class, () -> connectAsClient(listener, ClusterToken.generate()));
+            assertTrue(e.getMessage().contains("prove"), e.getMessage());
+            impostor.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    void beforeAuthenticating_aPeerCannotMakeTheServerAllocateLargeBuffers() throws Exception {
+        try (ServerSocket listener = new ServerSocket(0)) {
+            CompletableFuture<Boolean> server = serve(listener, ClusterToken.generate());
+            try (Socket s = new Socket("localhost", listener.getLocalPort())) {
+                TcpMessageReader r = new TcpMessageReader(s.getInputStream());
+                java.io.DataOutputStream out = new java.io.DataOutputStream(s.getOutputStream());
+                r.read(); // WELCOME
+                byte[] header = ("{\"type\":\"AUTH\",\"bodyLength\":" + TcpMessageReader.MAX_BODY_BYTES + "}")
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                out.writeInt(header.length);
+                out.write(header);
+                out.flush();
+                assertFalse(server.get(5, TimeUnit.SECONDS), "rejected from the header alone, nothing allocated");
+            }
+        }
+    }
 }

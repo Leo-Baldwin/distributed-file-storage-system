@@ -12,8 +12,6 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
@@ -57,9 +55,6 @@ public final class KeyFile {
      * @throws IOException if the file already exists (a key file is never silently replaced)
      */
     public static void create(Path file, DataKeys keys, char[] passphrase, Argon2Settings settings) throws IOException {
-        if (Files.exists(file)) {
-            throw new IOException("Key file already exists: " + file + " (refusing to overwrite it)");
-        }
         if (passphrase.length < 8) {
             throw new IllegalArgumentException("passphrase must be at least 8 characters");
         }
@@ -85,16 +80,7 @@ public final class KeyFile {
         String json = GSON.toJson(new Stored(1, "argon2id", settings.memoryKib(), settings.iterations(),
                 settings.parallelism(), b64.encodeToString(salt), b64.encodeToString(nonce), b64.encodeToString(wrapped)));
 
-        Path parent = file.toAbsolutePath().getParent();
-        Files.createDirectories(parent);
-        Path temp = Files.createTempFile(parent, ".dfs-key-", ".tmp");
-        try {
-            restrictToOwner(temp);
-            Files.writeString(temp, json + "\n", StandardCharsets.UTF_8);
-            Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE);
-        } finally {
-            Files.deleteIfExists(temp);
-        }
+        SecretFiles.createNew(file, json + "\n");
     }
 
     /**
@@ -111,6 +97,11 @@ public final class KeyFile {
         }
         if (s == null || s.version() != 1 || !"argon2id".equals(s.kdf())) {
             throw new IOException("Unsupported key file format: " + file);
+        }
+        // A tampered file must not be able to hang us or exhaust memory
+        if (s.memoryKib() < 1024 || s.memoryKib() > 4 * 1024 * 1024 || s.iterations() < 1 || s.iterations() > 64
+                || s.parallelism() < 1 || s.parallelism() > 16) {
+            throw new IOException("Key file has out-of-range Argon2 settings: " + file);
         }
         Base64.Decoder b64 = Base64.getDecoder();
         byte[] kek = argon2(passphrase, b64.decode(s.salt()),
@@ -145,38 +136,38 @@ public final class KeyFile {
         Argon2BytesGenerator generator = new Argon2BytesGenerator();
         generator.init(params);
         byte[] out = new byte[32];
-        byte[] pass = new String(passphrase).getBytes(StandardCharsets.UTF_8);
+        // Encode via a buffer (not a String, which can't be wiped) and wipe every copy afterwards
+        java.nio.ByteBuffer encoded = StandardCharsets.UTF_8.encode(java.nio.CharBuffer.wrap(passphrase));
+        byte[] pass = new byte[encoded.remaining()];
+        encoded.get(pass);
         try {
             generator.generateBytes(pass, out);
         } finally {
             Arrays.fill(pass, (byte) 0);
+            if (encoded.hasArray()) {
+                Arrays.fill(encoded.array(), (byte) 0);
+            }
         }
         return out;
     }
 
-    private static void restrictToOwner(Path file) {
-        try {
-            Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"));
-        } catch (UnsupportedOperationException | IOException ignored) {
-            // Not a POSIX file system (e.g. Windows); rely on the user profile's permissions
-        }
-    }
 
     // ------------------------------------------------------------------ recovery key
 
     private static final String BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    private static final int CHECK_BYTES = 4; // a typo slips through about once in 4 billion
 
     /**
-     * The recovery key: the master key plus a 2-byte checksum, in Base32, grouped in fives,
+     * The recovery key: the master key plus a 4-byte checksum, in Base32, grouped in fives,
      * e.g. {@code ABCDE-FGHIJ-...}. The checksum catches typos when it is typed back in.
      */
     public static String recoveryKey(DataKeys keys) {
         byte[] master = keys.masterKey();
-        byte[] withCheck = Arrays.copyOf(master, master.length + 2);
-        byte[] check = sha256(master);
-        withCheck[master.length] = check[0];
-        withCheck[master.length + 1] = check[1];
+        byte[] withCheck = Arrays.copyOf(master, master.length + CHECK_BYTES);
+        System.arraycopy(sha256(master), 0, withCheck, master.length, CHECK_BYTES);
+        Arrays.fill(master, (byte) 0);
         String encoded = base32(withCheck);
+        Arrays.fill(withCheck, (byte) 0);
         StringBuilder grouped = new StringBuilder();
         for (int i = 0; i < encoded.length(); i += 5) {
             if (i > 0) grouped.append('-');
@@ -191,15 +182,20 @@ public final class KeyFile {
     public static DataKeys fromRecoveryKey(String recoveryKey) {
         String cleaned = recoveryKey.replaceAll("[\\s-]", "").toUpperCase(Locale.ROOT);
         byte[] bytes = unbase32(cleaned);
-        if (bytes.length != DataKeys.MASTER_KEY_BYTES + 2) {
+        if (bytes.length != DataKeys.MASTER_KEY_BYTES + CHECK_BYTES) {
             throw new IllegalArgumentException("recovery key has the wrong length");
         }
         byte[] master = Arrays.copyOf(bytes, DataKeys.MASTER_KEY_BYTES);
-        byte[] check = sha256(master);
-        if (bytes[32] != check[0] || bytes[33] != check[1]) {
+        byte[] check = Arrays.copyOf(sha256(master), CHECK_BYTES);
+        if (!MessageDigest.isEqual(check, Arrays.copyOfRange(bytes, DataKeys.MASTER_KEY_BYTES, bytes.length))) {
             throw new IllegalArgumentException("recovery key checksum doesn't match (check for a typo)");
         }
-        return new DataKeys(master);
+        try {
+            return new DataKeys(master);
+        } finally {
+            Arrays.fill(master, (byte) 0);
+            Arrays.fill(bytes, (byte) 0);
+        }
     }
 
     private static String base32(byte[] data) {

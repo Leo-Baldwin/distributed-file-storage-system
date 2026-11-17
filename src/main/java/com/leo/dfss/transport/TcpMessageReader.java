@@ -41,6 +41,22 @@ public class TcpMessageReader {
         this.in = new DataInputStream(new BufferedInputStream(inputStream, 64 * 1024));
     }
 
+    /** Length of the per-message authentication tag once {@link #enableMac} has been called. */
+    public static final int MAC_BYTES = 32;
+
+    private javax.crypto.Mac mac;   // null until the handshake has established a session key
+    private long sequence;          // number of authenticated messages received so far
+
+    /**
+     * From now on every message must end with HMAC-SHA256(sessionKey, sequence | header | body).
+     * Called once the handshake has derived a session key, so a message injected, altered,
+     * replayed or reordered by someone on the network path is rejected.
+     */
+    public void enableMac(byte[] sessionKey) {
+        this.mac = TcpMessageWriter.newMac(sessionKey);
+        this.sequence = 0;
+    }
+
     /**
      * Blocks until a full framed message is read.
      *
@@ -48,12 +64,20 @@ public class TcpMessageReader {
      * @throws IOException if the stream is corrupted or a framing rule is violated
      */
     public ReceivedMessage read() throws IOException {
+        return read(MAX_HEADER_BYTES, MAX_BODY_BYTES);
+    }
+
+    /**
+     * Reads one message, accepting at most the given sizes. Used with small limits before a peer
+     * has authenticated, so an unauthenticated peer can't make the server allocate large buffers.
+     */
+    public ReceivedMessage read(int maxHeaderBytes, int maxBodyBytes) throws IOException {
         try {
             // 1) Read the 4-byte header length (EOFException indicates end-of-stream)
             int headerLength = in.readInt(); // throws EOFException if stream is closed.
 
             // Reject before allocating, so a peer can't make us allocate an arbitrary amount of memory
-            if (headerLength <= 0 || headerLength > MAX_HEADER_BYTES) {
+            if (headerLength <= 0 || headerLength > maxHeaderBytes) {
                 throw new IOException("Invalid header length: " + headerLength);
             }
 
@@ -74,7 +98,7 @@ public class TcpMessageReader {
                 throw new IOException("Invalid header JSON (parsed null)");
             }
             int bodyLength = header.getBodyLength();
-            if (bodyLength < 0 || bodyLength > MAX_BODY_BYTES) {
+            if (bodyLength < 0 || bodyLength > maxBodyBytes) {
                 throw new IOException("Invalid body length: " + bodyLength);
             }
 
@@ -83,6 +107,17 @@ public class TcpMessageReader {
             if (bodyLength > 0) {
                 body = new byte[bodyLength];
                 in.readFully(body);
+            }
+
+            // 4) With a session key, the message must carry a valid tag for this exact position
+            if (mac != null) {
+                byte[] tag = new byte[MAC_BYTES];
+                in.readFully(tag);
+                byte[] expected = TcpMessageWriter.tag(mac, sequence, headerBytes, body);
+                if (!java.security.MessageDigest.isEqual(tag, expected)) {
+                    throw new IOException("Message authentication failed (tampered, injected or replayed)");
+                }
+                sequence++;
             }
 
             return new ReceivedMessage(header, body);

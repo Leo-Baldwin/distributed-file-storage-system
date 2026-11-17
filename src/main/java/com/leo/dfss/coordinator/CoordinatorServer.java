@@ -430,6 +430,13 @@ public class CoordinatorServer {
      * retry shortly (nodes report new chunks within a fraction of a second).
      */
     public CommitOutcome commitFile(String fileId, List<String> chunkHashes) {
+        return commitFile(fileId, chunkHashes, null);
+    }
+
+    /**
+     * @param manifestMac the client's tag over the file's metadata (stored opaquely; null if unencrypted)
+     */
+    public CommitOutcome commitFile(String fileId, List<String> chunkHashes, String manifestMac) {
         Optional<FileMetadata> file = store.getFile(fileId);
         if (file.isEmpty()) {
             return new CommitOutcome("ERROR", 0, "Unknown fileId: " + fileId);
@@ -438,7 +445,7 @@ public class CoordinatorServer {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + fileId);
         }
         if (file.get().isErasureCoded()) {
-            return commitErasureCoded(file.get(), chunkHashes);
+            return commitErasureCoded(file.get(), chunkHashes, manifestMac);
         }
         if (chunkHashes.size() != file.get().totalChunks()) {
             return new CommitOutcome("ERROR", 0, "Expected " + file.get().totalChunks()
@@ -450,7 +457,7 @@ public class CoordinatorServer {
             return new CommitOutcome("MISSING_CHUNKS", missing, missing + " chunk(s) not yet held by any node");
         }
 
-        if (!store.commitFile(fileId, chunkHashes, System.currentTimeMillis())) {
+        if (!store.commitFile(fileId, chunkHashes, null, manifestMac, System.currentTimeMillis())) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + fileId);
         }
         // From now on the repair loop keeps these chunks at the file's copy count
@@ -466,7 +473,7 @@ public class CoordinatorServer {
      * Commits an erasure-coded file. The hash list holds, per chunk, the chunk's hash followed by
      * its k + m shard hashes. Every shard must already be held by a node.
      */
-    private CommitOutcome commitErasureCoded(FileMetadata file, List<String> hashes) {
+    private CommitOutcome commitErasureCoded(FileMetadata file, List<String> hashes, String manifestMac) {
         int n = file.totalShards();
         if (hashes.size() != file.totalChunks() * (1 + n)) {
             return new CommitOutcome("ERROR", 0, "Expected " + file.totalChunks() * (1 + n)
@@ -485,7 +492,7 @@ public class CoordinatorServer {
         if (missing > 0) {
             return new CommitOutcome("MISSING_CHUNKS", missing, missing + " shard(s) not yet held by any node");
         }
-        if (!store.commitFile(file.fileId(), chunkHashes, shards, System.currentTimeMillis())) {
+        if (!store.commitFile(file.fileId(), chunkHashes, shards, manifestMac, System.currentTimeMillis())) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + file.fileId());
         }
         List<MetadataStore.Stripe> added = new ArrayList<>(shards.size());
@@ -500,6 +507,10 @@ public class CoordinatorServer {
     }
 
     /** @return the committed erasure-coded file's shard hashes, per chunk */
+    public String getManifestMac(String fileId) {
+        return store.getManifestMac(fileId);
+    }
+
     public List<List<String>> getFileShards(String fileId) {
         return store.getFileShards(fileId);
     }

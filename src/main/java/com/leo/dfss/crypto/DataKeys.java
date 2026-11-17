@@ -19,6 +19,7 @@ public final class DataKeys {
     private final byte[] chunkKey;
     private final byte[] nonceKey;
     private final byte[] nameKey;
+    private final byte[] manifestKey;
 
     public DataKeys(byte[] masterKey) {
         if (masterKey == null || masterKey.length != MASTER_KEY_BYTES) {
@@ -28,6 +29,7 @@ public final class DataKeys {
         this.chunkKey = derive("dfs chunk encryption v1");
         this.nonceKey = derive("dfs chunk nonce v1");
         this.nameKey = derive("dfs name encryption v1");
+        this.manifestKey = derive("dfs manifest authentication v1");
     }
 
     /** @return a fresh random master key */
@@ -58,6 +60,10 @@ public final class DataKeys {
         return nameKey;
     }
 
+    byte[] manifestKey() {
+        return manifestKey;
+    }
+
     /** @return true if both hold the same master key (constant-time comparison) */
     public boolean sameAs(DataKeys other) {
         return java.security.MessageDigest.isEqual(masterKey, other.masterKey);
@@ -74,5 +80,6 @@ public final class DataKeys {
         Arrays.fill(chunkKey, (byte) 0);
         Arrays.fill(nonceKey, (byte) 0);
         Arrays.fill(nameKey, (byte) 0);
+        Arrays.fill(manifestKey, (byte) 0);
     }
 }

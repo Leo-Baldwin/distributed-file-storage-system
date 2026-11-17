@@ -155,4 +155,33 @@ class CryptoTest {
         salt[0] = 1;
         assertFalse(java.util.Arrays.equals(a, KeyFile.argon2("passphrase one".toCharArray(), salt, FAST)));
     }
+
+    @Test
+    void aKeyFileWithAbsurdArgon2Settings_isRefused_notObeyed() throws Exception {
+        Path file = tempDir.resolve("key");
+        KeyFile.create(file, DataKeys.generate(), "a long passphrase".toCharArray(), FAST);
+        Files.writeString(file, Files.readString(file).replaceFirst("\"memoryKib\":\\d+", "\"memoryKib\":999999999"));
+        assertThrows(java.io.IOException.class, () -> KeyFile.unlock(file, "a long passphrase".toCharArray()));
+    }
+
+    @Test
+    void secretFiles_areNeverReplaced_evenByConcurrentWriters() throws Exception {
+        Path file = tempDir.resolve("token");
+        int created = 0;
+        java.util.List<java.util.concurrent.Future<Boolean>> attempts = new java.util.ArrayList<>();
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        for (int i = 0; i < 8; i++) {
+            attempts.add(pool.submit(() -> {
+                try {
+                    ClusterToken.generate().save(file);
+                    return true;
+                } catch (java.io.IOException e) {
+                    return false;
+                }
+            }));
+        }
+        for (var a : attempts) if (a.get()) created++;
+        pool.shutdown();
+        assertEquals(1, created, "exactly one writer wins; the rest are refused");
+    }
 }

@@ -26,6 +26,15 @@ import java.util.HexFormat;
  * configured on either side, WELCOME carries no challenge and the handshake is skipped (only for
  * explicitly insecure setups and old tests).
  *
+ * <b>Session integrity.</b> Both sides then derive one key per direction from the token and
+ * both challenges, and every later message carries an HMAC over its sequence number, header and
+ * body ({@link TcpMessageReader#enableMac}). Someone on the network path who lets the handshake
+ * complete (or relays it) therefore can't inject, alter, replay or reorder anything afterwards.
+ *
+ * <b>Before authentication</b> a peer may send one small message (no body), must finish within
+ * one overall deadline, and only a limited number may be pending at once, so tokenless peers
+ * can't exhaust memory or threads.
+ *
  * The handshake authenticates; it does not encrypt the connection. Data is already encrypted by
  * clients and verified by hash; for network-level privacy run the cluster over WireGuard/Tailscale.
  */
@@ -44,6 +53,18 @@ public final class Handshake {
     private static final Gson GSON = new Gson();
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int HANDSHAKE_TIMEOUT_MS = 10_000;
+    private static final int MAX_PREAUTH_HEADER_BYTES = 1024;
+    static final int MAX_PENDING_HANDSHAKES = 64;
+
+    // Unauthenticated connections currently in the handshake, across this whole process
+    private static final java.util.concurrent.Semaphore PENDING = new java.util.concurrent.Semaphore(MAX_PENDING_HANDSHAKES);
+    // Closes sockets that don't finish the handshake in time, however slowly they trickle bytes
+    private static final java.util.concurrent.ScheduledExecutorService DEADLINES =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "HandshakeDeadlines");
+                t.setDaemon(true);
+                return t;
+            });
 
     private Handshake() {
     }
@@ -61,14 +82,34 @@ public final class Handshake {
             return true;
         }
 
-        int previousTimeout = socket.getSoTimeout();
-        socket.setSoTimeout(HANDSHAKE_TIMEOUT_MS); // an idle, unauthenticated peer can't hold a thread forever
+        if (!PENDING.tryAcquire()) {
+            log(socket, "too many connections authenticating");
+            writer.send(new Message("ERROR", "Too many connections are authenticating; try again"), null);
+            return false;
+        }
+        // One deadline for the whole handshake: a peer sending a byte every few seconds can't
+        // keep resetting a per-read timeout
+        java.util.concurrent.ScheduledFuture<?> deadline = DEADLINES.schedule(() -> {
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }, HANDSHAKE_TIMEOUT_MS, java.util.concurrent.TimeUnit.MILLISECONDS);
         try {
-            ReceivedMessage msg = reader.read();
+            // Only a small AUTH message is acceptable before authentication: no large allocations
+            ReceivedMessage msg;
+            try {
+                msg = reader.read(MAX_PREAUTH_HEADER_BYTES, 0);
+            } catch (IOException e) {
+                log(socket, "bad or late AUTH (" + e.getMessage() + ")");
+                return false; // oversized, malformed, or closed by the deadline
+            }
             if (msg == null) {
+                log(socket, "peer closed the connection before authenticating");
                 return false;
             }
             if (!"AUTH".equals(msg.getHeader().getType())) {
+                log(socket, "sent " + msg.getHeader().getType() + " before authenticating");
                 writer.send(new Message("ERROR", "Authentication required"), null);
                 return false;
             }
@@ -82,14 +123,19 @@ public final class Handshake {
                     || !validHex(auth.clientChallenge()) || !validHex(auth.proof())
                     || !MessageDigest.isEqual(HexFormat.of().parseHex(auth.proof()),
                     proof(token, "client", serverChallenge, auth.clientChallenge()))) {
+                log(socket, "wrong proof (different cluster token?)");
                 writer.send(new Message("ERROR", "Authentication failed"), null);
                 return false;
             }
             writer.send(new Message("AUTH_OK", GSON.toJson(new AuthOk(
                     HexFormat.of().formatHex(proof(token, "server", serverChallenge, auth.clientChallenge()))))), null);
+            // Everything after this point is authenticated message by message
+            reader.enableMac(sessionKey(token, "c2s", serverChallenge, auth.clientChallenge()));
+            writer.enableMac(sessionKey(token, "s2c", serverChallenge, auth.clientChallenge()));
             return true;
         } finally {
-            socket.setSoTimeout(previousTimeout);
+            deadline.cancel(false);
+            PENDING.release();
         }
     }
 
@@ -101,8 +147,11 @@ public final class Handshake {
      */
     public static void client(TcpMessageReader reader, TcpMessageWriter writer, ClusterToken token) throws IOException {
         ReceivedMessage msg = reader.read();
-        if (msg == null || !"WELCOME".equals(msg.getHeader().getType())) {
-            throw new IOException("Peer did not send WELCOME");
+        if (msg == null) {
+            throw new IOException("Peer closed the connection before sending WELCOME");
+        }
+        if (!"WELCOME".equals(msg.getHeader().getType())) {
+            throw new IOException("Peer sent " + msg.getHeader().getType() + " instead of WELCOME: " + msg.getHeader().getData());
         }
         Welcome welcome;
         try {
@@ -148,6 +197,18 @@ public final class Handshake {
                 proof(token, "server", serverChallenge, clientChallenge))) {
             throw new IOException("Peer failed to prove it holds the cluster token");
         }
+        writer.enableMac(sessionKey(token, "c2s", serverChallenge, clientChallenge));
+        reader.enableMac(sessionKey(token, "s2c", serverChallenge, clientChallenge));
+    }
+
+    private static void log(Socket socket, String reason) {
+        System.out.println("Handshake with " + socket.getRemoteSocketAddress() + " failed: " + reason);
+    }
+
+    /** A per-connection, per-direction key: only the two peers that just authenticated can compute it. */
+    private static byte[] sessionKey(ClusterToken token, String direction, String serverChallenge, String clientChallenge) {
+        return token.mac(("dfs-session-v1|" + direction + "|" + serverChallenge + "|" + clientChallenge)
+                .getBytes(StandardCharsets.US_ASCII));
     }
 
     private static byte[] proof(ClusterToken token, String role, String serverChallenge, String clientChallenge) {

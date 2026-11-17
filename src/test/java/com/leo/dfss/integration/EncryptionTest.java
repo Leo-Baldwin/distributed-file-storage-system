@@ -100,12 +100,90 @@ class EncryptionTest {
     }
 
     @Test
-    void unencryptedFiles_stillWork_alongsideEncryptedOnes() throws Exception {
+    void unencryptedFiles_areRefusedByAKeyHolder_unlessExplicitlyAllowed() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
         Path plain = Files.writeString(tempDir.resolve("public.txt"), "nothing secret here");
         String id = new UploadOrchestratorClient(client(null)).uploadFile(plain);
-        Path out = new DownloadOrchestratorClient(client(keys)).downloadFile(id, tempDir.resolve("out"));
+
+        // Otherwise anyone able to alter metadata could swap in a planted plaintext file
+        IOException e = assertThrows(IOException.class,
+                () -> new DownloadOrchestratorClient(client(keys)).downloadFile(id, tempDir.resolve("refused")));
+        assertTrue(e.getMessage().contains("without encryption"), e.getMessage());
+
+        Path out = new DownloadOrchestratorClient(client(keys), true).downloadFile(id, tempDir.resolve("out"));
         assertEquals("nothing secret here", Files.readString(out));
+        assertEquals("nothing secret here", Files.readString(
+                new DownloadOrchestratorClient(client(null)).downloadFile(id, tempDir.resolve("nokey"))));
+    }
+
+    // A malicious Coordinator can rewrite anything it stores. Each chunk would still decrypt, so
+    // only the client's own tag over the file's metadata can catch these.
+
+    @Test
+    void aCoordinatorReorderingChunks_isCaught() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        String id = new UploadOrchestratorClient(client(keys)).uploadFile(secretFile(), 1);
+        sql("UPDATE file_chunks SET chunk_index = -1 WHERE file_id = ? AND chunk_index = 0", id);
+        sql("UPDATE file_chunks SET chunk_index = 0 WHERE file_id = ? AND chunk_index = 1", id);
+        sql("UPDATE file_chunks SET chunk_index = 1 WHERE file_id = ? AND chunk_index = -1", id);
+        assertTampered(id);
+    }
+
+    @Test
+    void aCoordinatorSwappingNamesBetweenFiles_isCaught() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        String a = new UploadOrchestratorClient(client(keys)).uploadFile(secretFile(), 1);
+        Path other = Files.writeString(tempDir.resolve("other.txt"), "other");
+        String b = new UploadOrchestratorClient(client(keys)).uploadFile(other, 1);
+        String nameA = sqlString("SELECT name FROM files WHERE file_id = ?", a);
+        String nameB = sqlString("SELECT name FROM files WHERE file_id = ?", b);
+        sql("UPDATE files SET name = ? WHERE file_id = ?", nameB, a);
+        sql("UPDATE files SET name = ? WHERE file_id = ?", nameA, b);
+        assertTampered(a);
+        assertTampered(b);
+    }
+
+    @Test
+    void aCoordinatorDowngradingAFileToUnencrypted_isCaught() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        String id = new UploadOrchestratorClient(client(keys)).uploadFile(secretFile(), 1);
+        sql("UPDATE files SET encrypted = 0 WHERE file_id = ?", id);
+        IOException e = assertThrows(IOException.class,
+                () -> new DownloadOrchestratorClient(client(keys)).downloadFile(id, tempDir.resolve("out")));
+        assertTrue(e.getMessage().contains("without encryption"), e.getMessage());
+    }
+
+    private void assertTampered(String fileId) throws IOException {
+        Path outDir = Files.createDirectories(tempDir.resolve("tampered-" + fileId));
+        IOException e = assertThrows(IOException.class,
+                () -> new DownloadOrchestratorClient(client(keys)).downloadFile(fileId, outDir));
+        assertTrue(e.getMessage().contains("failed verification"), e.getMessage());
+        try (Stream<Path> left = Files.list(outDir)) {
+            assertEquals(0, left.count(), "nothing is written for a tampered file");
+        }
+    }
+
+    private Path metadataDb() {
+        return tempDir.resolve("cluster").resolve("coordinator").resolve("metadata.db");
+    }
+
+    private void sql(String statement, String... args) throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + metadataDb());
+             var ps = db.prepareStatement(statement)) {
+            for (int i = 0; i < args.length; i++) ps.setString(i + 1, args[i]);
+            ps.executeUpdate();
+        }
+    }
+
+    private String sqlString(String query, String arg) throws Exception {
+        try (var db = java.sql.DriverManager.getConnection("jdbc:sqlite:" + metadataDb());
+             var ps = db.prepareStatement(query)) {
+            ps.setString(1, arg);
+            try (var rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        }
     }
 
     // ----------------------------------------------------------------- helpers

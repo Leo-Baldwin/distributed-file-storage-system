@@ -32,9 +32,20 @@ public class DownloadOrchestratorClient {
     private static final long HOLDER_WAIT_MS = 30_000;
 
     private final ClientConfig config;
+    private final boolean allowUnencrypted;
 
     public DownloadOrchestratorClient(ClientConfig config) {
+        this(config, false);
+    }
+
+    /**
+     * @param allowUnencrypted with keys configured, also accept files that were stored unencrypted.
+     *                         Off by default: otherwise someone able to tamper with metadata could
+     *                         substitute a planted unencrypted file for one of yours.
+     */
+    public DownloadOrchestratorClient(ClientConfig config, boolean allowUnencrypted) {
         this.config = config;
+        this.allowUnencrypted = allowUnencrypted;
     }
 
     /** Uses a Coordinator on localhost at the default port. */
@@ -91,6 +102,10 @@ public class DownloadOrchestratorClient {
 
         com.leo.dfss.crypto.ChunkCipher cipher = null;
         String name = info.filename();
+        if (!info.encrypted() && config.keys() != null && !allowUnencrypted) {
+            throw new IOException("This file was stored without encryption, so its integrity can't be verified "
+                    + "with your key; download it with --allow-unencrypted if you expect that");
+        }
         if (info.encrypted()) {
             if (config.keys() == null) {
                 throw new IOException("This file is encrypted; a key is required to download it");
@@ -100,6 +115,13 @@ public class DownloadOrchestratorClient {
                 name = cipher.decryptName(info.filename());
             } catch (com.leo.dfss.crypto.ChunkCipher.DecryptionException e) {
                 throw new IOException("Can't decrypt this file with your key (" + e.getMessage() + ")", e);
+            }
+            // Check our own tag over the metadata before fetching anything: catches reordered or
+            // spliced chunks and swapped names, which per-chunk decryption alone would accept
+            List<String> hashes = placements.stream().map(ChunkPlacements.Placement::hash).toList();
+            if (!cipher.verifyManifest(info.manifestMac(), info.fileId(), info.filename(), info.totalSizeBytes(),
+                    info.chunkSizeBytes(), info.dataShards(), info.parityShards(), hashes)) {
+                throw new IOException("This file's metadata failed verification (it may have been tampered with)");
             }
         }
 

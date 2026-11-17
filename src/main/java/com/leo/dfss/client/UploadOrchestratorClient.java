@@ -113,7 +113,10 @@ public class UploadOrchestratorClient {
         }
 
         List<String> hashes = init.dataShards() > 0 ? uploadStripes(filePath, init, cipher) : uploadChunks(filePath, init, cipher);
-        commit(init.fileId(), hashes);
+        // Our own tag over everything the Coordinator will store about this file, checked on download
+        String manifestMac = cipher == null ? null : cipher.manifestMac(init.fileId(), storedName, fileSize,
+                init.chunkSizeBytes(), init.dataShards(), init.parityShards(), hashes);
+        commit(init.fileId(), hashes, manifestMac);
         return init.fileId();
     }
 
@@ -256,12 +259,12 @@ public class UploadOrchestratorClient {
      * Commits the file. Retries while the Coordinator reports MISSING_CHUNKS, which only means the
      * nodes haven't finished reporting chunks they just stored.
      */
-    private void commit(String fileId, List<String> hashes) {
+    private void commit(String fileId, List<String> hashes, String manifestMac) {
         long deadline = System.currentTimeMillis() + COMMIT_RETRY_TIMEOUT_MS;
         long backoffMs = 50;
         try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
             while (true) {
-                FilesCommitAck ack = coordinator.request("FILES_COMMIT", new FilesCommitRequest(fileId),
+                FilesCommitAck ack = coordinator.request("FILES_COMMIT", new FilesCommitRequest(fileId, manifestMac),
                         ChunkHashes.pack(hashes), "FILES_COMMIT_ACK", FilesCommitAck.class);
                 if ("OK".equals(ack.status())) {
                     System.err.println("Committed " + fileId);
