@@ -20,19 +20,29 @@ import java.util.function.BooleanSupplier;
 final class TestCluster implements AutoCloseable {
 
     static final long FAST_HEARTBEAT_MS = 200;
+    static final long FAST_LOST_AFTER_MS = 1_000;
 
     private final Path baseDir;
+    private final long lostAfterMs;
     CoordinatorServer coordinator;
     final List<NodeServer> nodes = new ArrayList<>();
     private int coordinatorPort;
 
-    private TestCluster(Path baseDir) {
+    private TestCluster(Path baseDir, long lostAfterMs) {
         this.baseDir = baseDir;
+        this.lostAfterMs = lostAfterMs;
     }
 
     static TestCluster start(Path baseDir, int nodeCount) throws Exception {
-        TestCluster cluster = new TestCluster(baseDir);
-        cluster.coordinator = startCoordinator(0, baseDir.resolve("coordinator"));
+        return start(baseDir, nodeCount, FAST_LOST_AFTER_MS);
+    }
+
+    /**
+     * @param lostAfterMs how long a node may be down before its copies are recreated elsewhere
+     */
+    static TestCluster start(Path baseDir, int nodeCount, long lostAfterMs) throws Exception {
+        TestCluster cluster = new TestCluster(baseDir, lostAfterMs);
+        cluster.coordinator = cluster.startCoordinator(0);
         cluster.coordinatorPort = cluster.coordinator.getPort();
         for (int i = 1; i <= nodeCount; i++) {
             cluster.addNode("test-domain-" + i);
@@ -45,7 +55,7 @@ final class TestCluster implements AutoCloseable {
     NodeServer addNode(String failureDomain) throws Exception {
         Path dataDir = baseDir.resolve("node-" + (nodes.size() + 1));
         NodeConfig config = new NodeConfig(0, dataDir, null, "localhost", coordinatorPort, failureDomain,
-                FAST_HEARTBEAT_MS);
+                FAST_HEARTBEAT_MS, 0 /* tests trigger scrubs explicitly */, Long.MAX_VALUE);
         NodeServer node = new NodeServer(config);
         startDaemon("IT-Node-" + (nodes.size() + 1), node::start);
         node.awaitReady(5, TimeUnit.SECONDS);
@@ -59,11 +69,14 @@ final class TestCluster implements AutoCloseable {
      */
     void restartCoordinator() throws Exception {
         coordinator.shutdown();
-        coordinator = startCoordinator(coordinatorPort, baseDir.resolve("coordinator"));
+        coordinator = startCoordinator(coordinatorPort);
     }
 
-    private static CoordinatorServer startCoordinator(int port, Path dataDir) throws Exception {
-        CoordinatorServer coordinator = new CoordinatorServer(CoordinatorConfig.of(port, dataDir));
+    /** Fast timings so failures are noticed and repaired within a second or two. */
+    private CoordinatorServer startCoordinator(int port) throws Exception {
+        CoordinatorConfig config = new CoordinatorConfig(port, baseDir.resolve("coordinator"),
+                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100);
+        CoordinatorServer coordinator = new CoordinatorServer(config);
         startDaemon("IT-Coordinator", coordinator::start);
         coordinator.awaitReady(5, TimeUnit.SECONDS);
         return coordinator;

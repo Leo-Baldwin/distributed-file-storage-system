@@ -6,13 +6,16 @@ package com.leo.dfss.coordinator;
  * Lifecycle: UPLOADING (created by FILES_INIT_REQUEST) → COMPLETE (after a successful FILES_COMMIT).
  * Only COMPLETE files can be downloaded. The ordered chunk hashes are stored separately and only
  * exist once the file is committed.
+ *
+ * @param copies how many copies of each of this file's chunks the cluster keeps
  */
 public record FileMetadata(String fileId,
                            String fileName,
                            long totalSizeBytes,
                            int chunkSizeBytes,
                            Status status,
-                           long createdEpochMs) {
+                           long createdEpochMs,
+                           int copies) {
 
     public enum Status {
         UPLOADING,

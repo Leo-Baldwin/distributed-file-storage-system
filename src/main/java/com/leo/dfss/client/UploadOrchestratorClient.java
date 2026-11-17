@@ -53,11 +53,21 @@ public class UploadOrchestratorClient {
     }
 
     /**
-     * Performs a full upload workflow for the given file.
+     * Uploads a file with the cluster's default number of copies.
      *
      * @return the new file's ID
      */
     public String uploadFile(Path filePath) {
+        return uploadFile(filePath, 0);
+    }
+
+    /**
+     * Performs a full upload workflow for the given file.
+     *
+     * @param copies how many copies the cluster should keep (0 for the cluster default)
+     * @return the new file's ID
+     */
+    public String uploadFile(Path filePath, int copies) {
         long fileSize;
         String fileName;
         try {
@@ -70,7 +80,7 @@ public class UploadOrchestratorClient {
         FilesInitResponse init;
         try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
             init = coordinator.request("FILES_INIT_REQUEST",
-                    new FilesInitRequest(fileName, fileSize, config.chunkSizeBytes()), null,
+                    new FilesInitRequest(fileName, fileSize, config.chunkSizeBytes(), copies), null,
                     "FILES_INIT_RESPONSE", FilesInitResponse.class);
         } catch (IOException e) {
             throw new RuntimeException("Failed to start upload with Coordinator: " + e.getMessage(), e);

@@ -1,0 +1,271 @@
+package com.leo.dfss.integration;
+
+import com.leo.dfss.client.DownloadOrchestratorClient;
+import com.leo.dfss.client.UploadOrchestratorClient;
+import com.leo.dfss.config.ClientConfig;
+import com.leo.dfss.coordinator.CoordinatorServer;
+import com.leo.dfss.coordinator.NodeInfo;
+import com.leo.dfss.coordinator.RepairPlanner;
+import com.leo.dfss.node.NodeServer;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Random;
+import java.util.stream.Stream;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+/**
+ * Phase 3: the cluster keeps every chunk at its required number of copies by itself.
+ */
+class ReplicationEngineTest {
+
+    @TempDir
+    Path tempDir;
+
+    private TestCluster cluster;
+
+    @AfterEach
+    void stop() {
+        if (cluster != null) cluster.close();
+    }
+
+    @Test
+    void lostHost_itsCopiesAreRecreatedElsewhere() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 4);
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        Path input = randomFile("a.bin", 500_000, 1);
+        String fileId = new UploadOrchestratorClient(client).uploadFile(input); // 3 copies on 4 hosts
+
+        NodeServer victim = holdingNode();
+        killAndAwaitLost(victim);
+
+        // Every chunk gets back to 3 copies on the 3 surviving hosts
+        awaitHealthy(3, "copies were not restored after losing a host");
+        assertEveryChunkHasLiveCopies(3);
+        assertTrue(cluster.coordinator.health().repairsCompleted() > 0);
+
+        assertArrayEquals(Files.readAllBytes(input), download(client, fileId));
+    }
+
+    @Test
+    void losingHostsOneAfterAnother_neverLosesData() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 5);
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        Path input = randomFile("b.bin", 400_000, 2);
+        String fileId = new UploadOrchestratorClient(client).uploadFile(input);
+
+        killAndAwaitLost(holdingNode());
+        awaitHealthy(3, "first loss not repaired");
+        killAndAwaitLost(holdingNode());
+        awaitHealthy(3, "second loss not repaired");
+
+        // Two of the original holders are gone, yet every chunk still has 3 live copies
+        assertEveryChunkHasLiveCopies(3);
+        assertArrayEquals(Files.readAllBytes(input), download(client, fileId));
+    }
+
+    @Test
+    void aNewHost_receivesTheCopiesThatCouldNotBePlacedBefore() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        new UploadOrchestratorClient(client).uploadFile(randomFile("c.bin", 200_000, 3)); // wants 3, only 2 hosts
+
+        cluster.coordinator.runRepairCycle();
+        RepairPlanner.Health before = cluster.coordinator.health();
+        assertEquals(before.chunks(), before.underReplicated(), "only 2 of 3 copies possible so far");
+
+        NodeServer newcomer = cluster.addNode("test-domain-new");
+        cluster.awaitActiveNodes(3);
+
+        awaitHealthy(3, "the new host was not given the missing copies");
+        assertEquals(before.chunks(), cluster.coordinator.getChunkLocations().chunkCount(newcomer.getNodeId()));
+    }
+
+    @Test
+    void corruptCopy_foundByScrubbing_isReplaced() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        Path input = randomFile("d.bin", 300_000, 4);
+        String fileId = new UploadOrchestratorClient(client).uploadFile(input, 2);
+
+        NodeServer node = cluster.nodes.get(0);
+        Path chunk = chunkFiles(node).get(0);
+        byte[] good = Files.readAllBytes(chunk);
+        byte[] bad = good.clone();
+        bad[bad.length / 2] ^= 0x01; // a single flipped bit, as from a failing disk
+        Files.write(chunk, bad);
+
+        assertEquals(1, node.scrubNow(), "scrubbing should find exactly the one corrupt chunk");
+        assertFalse(Files.exists(chunk), "the corrupt copy is deleted");
+
+        // The repair loop restores the missing copy from the healthy one on the other node
+        TestCluster.awaitTrue(() -> Files.exists(chunk), () -> "the corrupt copy was not replaced");
+        assertArrayEquals(good, Files.readAllBytes(chunk));
+        awaitHealthy(2, "cluster not healthy after the repair");
+        assertArrayEquals(Files.readAllBytes(input), download(client, fileId));
+    }
+
+    @Test
+    void eachFile_getsTheNumberOfCopiesItAskedFor() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 4);
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        UploadOrchestratorClient uploader = new UploadOrchestratorClient(client);
+
+        uploader.uploadFile(randomFile("two.bin", 100_000, 5), 2);
+        assertEquals(2, holderCount(chunkHashesOf("two.bin")));
+
+        uploader.uploadFile(randomFile("four.bin", 100_000, 6), 4);
+        assertEquals(4, holderCount(chunkHashesOf("four.bin")));
+    }
+
+    @Test
+    void repairs_neverPutTwoCopiesOnTheSameMachine() throws Exception {
+        // Three machines (domains 1-3), and a second node on machine 1 (e.g. a second disk)
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        NodeServer secondDiskOnMachine1 = cluster.addNode("test-domain-1");
+        cluster.awaitActiveNodes(4);
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        new UploadOrchestratorClient(client).uploadFile(randomFile("f.bin", 200_000, 8)); // one copy per machine
+
+        // Lose machine 2. Only machines 1 and 3 remain, and both already hold a copy
+        NodeServer machine2 = cluster.nodes.get(1);
+        killAndAwaitLost(machine2);
+        for (int i = 0; i < 10; i++) {
+            cluster.coordinator.runRepairCycle();
+            Thread.sleep(50);
+        }
+
+        // Correct behaviour: stay at 2 copies (on 2 machines) rather than fake a third copy on
+        // machine 1's second disk, which would fail together with the first
+        RepairPlanner.Health h = cluster.coordinator.health();
+        assertEquals(h.chunks(), h.underReplicated(), "copies can't be restored without a third machine");
+        assertEquals(0, cluster.coordinator.getChunkLocations().chunkCount(secondDiskOnMachine1.getNodeId()));
+    }
+
+    @Test
+    void briefOutage_withinTheGracePeriod_triggersNoRepairs() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 4, 60_000); // a host may be down for a minute
+        ClientConfig client = cluster.client().withChunkSize(64 * 1024);
+        new UploadOrchestratorClient(client).uploadFile(randomFile("e.bin", 200_000, 7));
+
+        NodeServer victim = holdingNode();
+        victim.shutdown();
+        TestCluster.awaitTrue(() -> cluster.coordinator.getNodes().get(victim.getNodeId()).getStatus() == NodeInfo.Status.DOWN,
+                () -> "node was never marked down");
+        for (int i = 0; i < 5; i++) {
+            cluster.coordinator.runRepairCycle();
+        }
+
+        RepairPlanner.Health h = cluster.coordinator.health();
+        assertEquals(0, h.repairsInFlight() + h.repairsCompleted(), "a node rebooting shouldn't trigger re-replication");
+        assertEquals(h.chunks(), h.healthy(), "copies on a node within its grace period still count");
+    }
+
+    // ----------------------------------------------------------------- helpers
+
+    /** A node that currently holds at least one chunk (and is still running). */
+    private NodeServer holdingNode() {
+        CoordinatorServer c = cluster.coordinator;
+        return cluster.nodes.stream()
+                .filter(n -> c.getNodes().get(n.getNodeId()).getStatus() == NodeInfo.Status.UP)
+                .filter(n -> c.getChunkLocations().chunkCount(n.getNodeId()) > 0)
+                .findFirst().orElseThrow();
+    }
+
+    /**
+     * Stops a node and waits until the Coordinator has declared it lost. Without this wait, a
+     * "copies are restored" check could pass before the failure was even noticed.
+     */
+    private void killAndAwaitLost(NodeServer node) throws InterruptedException {
+        node.shutdown();
+        TestCluster.awaitTrue(() -> cluster.coordinator.getNodes().get(node.getNodeId())
+                        .isLost(System.currentTimeMillis(), TestCluster.FAST_LOST_AFTER_MS),
+                () -> "node " + node.getNodeId() + " was never declared lost");
+        assertFalse(everyChunkHasLiveCopies(3), "losing a holder must leave some chunk short of copies");
+    }
+
+    private void awaitHealthy(int copies, String message) throws InterruptedException {
+        TestCluster.awaitTrue(() -> {
+            RepairPlanner.Health h = cluster.coordinator.health();
+            return h.chunks() > 0 && h.healthy() == h.chunks() && h.repairsInFlight() == 0
+                    && everyChunkHasLiveCopies(copies);
+        }, () -> message + ": " + cluster.coordinator.health());
+    }
+
+    private boolean everyChunkHasLiveCopies(int copies) {
+        return allChunkHashes().stream().allMatch(h -> liveHolders(h) >= copies);
+    }
+
+    private void assertEveryChunkHasLiveCopies(int copies) {
+        for (String hash : allChunkHashes()) {
+            assertTrue(liveHolders(hash) >= copies, "chunk " + hash + " has only " + liveHolders(hash) + " live copies");
+        }
+    }
+
+    private long liveHolders(String hash) {
+        return cluster.coordinator.getChunkLocations().nodesFor(hash).stream()
+                .map(id -> cluster.coordinator.getNodes().get(id))
+                .filter(n -> n != null && n.getStatus() == NodeInfo.Status.UP)
+                .count();
+    }
+
+    /** Distinct holder count, asserting every chunk of the file has the same number. */
+    private int holderCount(List<String> hashes) {
+        int count = cluster.coordinator.getChunkLocations().nodesFor(hashes.get(0)).size();
+        for (String h : hashes) {
+            assertEquals(count, cluster.coordinator.getChunkLocations().nodesFor(h).size());
+        }
+        return count;
+    }
+
+    private List<String> allChunkHashes() {
+        return cluster.nodes.stream()
+                .flatMap(n -> {
+                    try {
+                        return chunkFiles(n).stream();
+                    } catch (IOException e) {
+                        return Stream.empty();
+                    }
+                })
+                .map(p -> p.getFileName().toString())
+                .distinct()
+                .toList();
+    }
+
+    private List<String> chunkHashesOf(String fileName) throws IOException {
+        byte[] data = Files.readAllBytes(tempDir.resolve(fileName));
+        List<String> hashes = new java.util.ArrayList<>();
+        for (int off = 0; off < data.length; off += 64 * 1024) {
+            hashes.add(com.leo.dfss.common.ChunkHashes.sha256Hex(
+                    java.util.Arrays.copyOfRange(data, off, Math.min(data.length, off + 64 * 1024))));
+        }
+        return hashes;
+    }
+
+    private byte[] download(ClientConfig client, String fileId) throws IOException {
+        return Files.readAllBytes(new DownloadOrchestratorClient(client).downloadFile(fileId, tempDir.resolve("out")));
+    }
+
+    private Path randomFile(String name, int size, long seed) throws IOException {
+        byte[] bytes = new byte[size];
+        new Random(seed).nextBytes(bytes);
+        return Files.write(tempDir.resolve(name), bytes);
+    }
+
+    private static List<Path> chunkFiles(NodeServer node) throws IOException {
+        Path chunks = node.getDataDir().resolve("chunks");
+        if (!Files.exists(chunks)) return List.of();
+        try (Stream<Path> files = Files.walk(chunks)) {
+            return files.filter(Files::isRegularFile)
+                    .filter(p -> p.getFileName().toString().length() == 64)
+                    .sorted()
+                    .toList();
+        }
+    }
+}

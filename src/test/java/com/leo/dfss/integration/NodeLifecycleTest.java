@@ -55,7 +55,7 @@ class NodeLifecycleTest {
         int port = first.getPort();
 
         NodeConfig config = new NodeConfig(0, tempDir.resolve("n"), null, "localhost", port, "d",
-                100); // fast heartbeats so the restart is noticed quickly
+                100, 0, Long.MAX_VALUE); // fast heartbeats so the restart is noticed quickly
         NodeServer node = new NodeServer(config);
         startDaemon(node::start);
         awaitTrue(() -> first.countActiveNodes() == 1);

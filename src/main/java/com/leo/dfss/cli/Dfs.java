@@ -12,6 +12,9 @@ import picocli.CommandLine.Command;
 import picocli.CommandLine.Option;
 import picocli.CommandLine.Parameters;
 
+import com.leo.dfss.client.StatusClient;
+import com.leo.dfss.protocol.StatusResponse;
+
 import java.nio.file.Path;
 import java.util.List;
 import java.util.concurrent.Callable;
@@ -31,6 +34,7 @@ import java.util.concurrent.Callable;
                 Dfs.Node.class,
                 Dfs.Put.class,
                 Dfs.Get.class,
+                Dfs.Status.class,
                 CommandLine.HelpCommand.class
         })
 public final class Dfs {
@@ -90,15 +94,23 @@ public final class Dfs {
         Path dataDir;
 
         @Option(names = "--replication-factor",
-                description = "Copies of each file (env DFS_REPLICATION_FACTOR, default ${DEFAULT-VALUE}).",
+                description = "Default copies of each file (env DFS_REPLICATION_FACTOR, default ${DEFAULT-VALUE}).",
                 defaultValue = "${env:DFS_REPLICATION_FACTOR:-3}")
         int replicationFactor;
+
+        @Option(names = "--lost-after-minutes",
+                description = "How long a node may be down before its copies are recreated elsewhere "
+                        + "(env DFS_LOST_AFTER_MINUTES, default ${DEFAULT-VALUE}).",
+                defaultValue = "${env:DFS_LOST_AFTER_MINUTES:-10}")
+        long lostAfterMinutes;
 
         @Override
         public Integer call() {
             new CoordinatorServer(new CoordinatorConfig(port, dataDir, replicationFactor,
                     CoordinatorConfig.DEFAULT_HEARTBEAT_TIMEOUT_MS,
-                    CoordinatorConfig.DEFAULT_SWEEP_INTERVAL_MS)).start();
+                    CoordinatorConfig.DEFAULT_SWEEP_INTERVAL_MS,
+                    lostAfterMinutes * 60_000,
+                    CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS)).start();
             return 0;
         }
     }
@@ -132,11 +144,18 @@ public final class Dfs {
                 defaultValue = "${env:DFS_FAILURE_DOMAIN}")
         String failureDomain;
 
+        @Option(names = "--scrub-interval-hours",
+                description = "Hours between background integrity scans; 0 disables "
+                        + "(env DFS_SCRUB_INTERVAL_HOURS, default ${DEFAULT-VALUE}).",
+                defaultValue = "${env:DFS_SCRUB_INTERVAL_HOURS:-6}")
+        double scrubIntervalHours;
+
         @Override
         public Integer call() {
             CoordinatorAddress c = new CoordinatorAddress(coordinator);
             new NodeServer(new NodeConfig(port, dataDir, advertiseHost, c.host, c.port, failureDomain,
-                    NodeConfig.DEFAULT_HEARTBEAT_INTERVAL_MS)).start();
+                    NodeConfig.DEFAULT_HEARTBEAT_INTERVAL_MS, (long) (scrubIntervalHours * 3_600_000),
+                    NodeConfig.DEFAULT_SCRUB_BYTES_PER_SECOND)).start();
             return 0;
         }
     }
@@ -166,11 +185,15 @@ public final class Dfs {
         @Parameters(paramLabel = "FILE", arity = "1..*", description = "Files to upload.")
         List<Path> files;
 
+        @Option(names = "--copies", description = "Copies to keep of these files (default: the cluster's setting).",
+                defaultValue = "0")
+        int copies;
+
         @Override
         public Integer call() {
             UploadOrchestratorClient client = new UploadOrchestratorClient(toConfig());
             for (Path file : files) {
-                String fileId = client.uploadFile(file);
+                String fileId = client.uploadFile(file, copies);
                 System.out.println(fileId + "  " + file.getFileName());
             }
             return 0;
@@ -192,6 +215,49 @@ public final class Dfs {
         public Integer call() throws Exception {
             new DownloadOrchestratorClient(toConfig()).downloadFile(fileId, outputDir);
             return 0;
+        }
+    }
+
+    @Command(name = "status", mixinStandardHelpOptions = true,
+            description = "Show hosts and replication health.")
+    static final class Status extends ClientOptions implements Callable<Integer> {
+
+        @Option(names = "--json", description = "Print machine-readable JSON.")
+        boolean json;
+
+        @Override
+        public Integer call() throws Exception {
+            StatusResponse s = new StatusClient(toConfig()).fetch();
+            if (json) {
+                System.out.println(new com.google.gson.GsonBuilder().setPrettyPrinting().create().toJson(s));
+                return 0;
+            }
+            System.out.printf("%-6s %-20s %-22s %-20s %8s %10s%n", "STATE", "NODE", "ADDRESS", "DOMAIN", "CHUNKS", "FREE");
+            for (StatusResponse.NodeStatus n : s.nodes()) {
+                System.out.printf("%-6s %-20s %-22s %-20s %8d %10s%n", n.state(), shorten(n.nodeId(), 20),
+                        n.host() + ":" + n.port(), shorten(n.failureDomain(), 20), n.chunks(), human(n.freeBytes()));
+            }
+            System.out.println();
+            System.out.printf("Chunks: %d total, %d healthy, %d under-replicated, %d unavailable%n",
+                    s.chunks(), s.healthy(), s.underReplicated(), s.unavailable());
+            System.out.printf("Repairs: %d in progress, %d completed, %d timed out%n",
+                    s.repairsInFlight(), s.repairsCompleted(), s.repairsAbandoned());
+            return s.unavailable() > 0 ? 2 : 0; // non-zero lets scripts alert on unreadable data
+        }
+
+        private static String shorten(String s, int max) {
+            return s.length() <= max ? s : s.substring(0, max - 1) + "…";
+        }
+
+        private static String human(long bytes) {
+            String[] units = {"B", "KiB", "MiB", "GiB", "TiB"};
+            double v = bytes;
+            int u = 0;
+            while (v >= 1024 && u < units.length - 1) {
+                v /= 1024;
+                u++;
+            }
+            return String.format("%.1f %s", v, units[u]);
         }
     }
 }

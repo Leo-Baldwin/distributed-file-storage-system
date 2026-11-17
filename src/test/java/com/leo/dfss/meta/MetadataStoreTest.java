@@ -16,7 +16,7 @@ class MetadataStoreTest {
     Path tempDir;
 
     private static FileMetadata uploading(String id) {
-        return new FileMetadata(id, "a.bin", 10, 4, FileMetadata.Status.UPLOADING, 1000);
+        return new FileMetadata(id, "a.bin", 10, 4, FileMetadata.Status.UPLOADING, 1000, 3);
     }
 
     @Test

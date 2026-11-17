@@ -15,10 +15,11 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 
 /**
- * One open connection to a storage Node, reused for many chunk transfers.
+ * One open connection to a storage Node, reused for many chunk transfers. Used by clients, and by
+ * nodes themselves to push chunks to each other during repair.
  * Not thread-safe: use one session per thread at a time.
  */
-final class NodeSession implements AutoCloseable {
+public final class NodeSession implements AutoCloseable {
 
     private static final Gson gson = new Gson();
     private static final int CONNECT_TIMEOUT_MS = 5_000;
@@ -37,7 +38,7 @@ final class NodeSession implements AutoCloseable {
     }
 
     /** Connects to a node and consumes its WELCOME message. */
-    static NodeSession open(String host, int port) throws IOException {
+    public static NodeSession open(String host, int port) throws IOException {
         Socket socket = new Socket();
         try {
             socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
@@ -55,7 +56,7 @@ final class NodeSession implements AutoCloseable {
     }
 
     /** Uploads one chunk under its hash and requires an OK acknowledgement. */
-    void uploadChunk(String hash, byte[] bytes) throws IOException {
+    public void uploadChunk(String hash, byte[] bytes) throws IOException {
         writer.send(new Message("CHUNK_UPLOAD", gson.toJson(new ChunkUploadRequest(hash))), bytes);
 
         Message header = readResponse();
@@ -72,7 +73,7 @@ final class NodeSession implements AutoCloseable {
      * The node is reachable but couldn't supply a good copy of one chunk (it doesn't have it, or
      * its copy failed the integrity check). Other chunks on the same node may be fine.
      */
-    static final class BadChunkException extends IOException {
+    public static final class BadChunkException extends IOException {
         BadChunkException(String message) {
             super(message);
         }
@@ -84,7 +85,7 @@ final class NodeSession implements AutoCloseable {
      * @throws BadChunkException if the node replies but has no good copy of this chunk
      * @throws IOException       if the connection to the node fails
      */
-    byte[] downloadChunk(String hash) throws IOException {
+    public byte[] downloadChunk(String hash) throws IOException {
         writer.send(new Message("CHUNK_DOWNLOAD", gson.toJson(new ChunkDownloadRequest(hash))), null);
 
         ReceivedMessage resp = reader.read();

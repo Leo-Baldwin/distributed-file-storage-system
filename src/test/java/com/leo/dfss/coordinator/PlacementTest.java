@@ -70,7 +70,7 @@ class PlacementTest {
         CoordinatorServer c = coordinator();
         node(c, "only", "d1", 10);
 
-        CoordinatorServer.UploadPlan plan = c.initFileUpload("x.bin", 10, 4);
+        CoordinatorServer.UploadPlan plan = c.initFileUpload("x.bin", 10, 4, 0);
         assertEquals(1, plan.targets().size());
         assertNotNull(plan.warning());
         c.shutdown();

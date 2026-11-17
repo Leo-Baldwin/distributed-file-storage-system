@@ -35,7 +35,7 @@ class CommitTest {
     }
 
     private String startUpload() {
-        return c.initFileUpload("f.bin", 10, 4).file().fileId(); // 3 chunks
+        return c.initFileUpload("f.bin", 10, 4, 0).file().fileId(); // 3 chunks
     }
 
     @Test
@@ -83,6 +83,6 @@ class CommitTest {
 
     @Test
     void absurdFileSizes_areRejected() {
-        assertThrows(IllegalArgumentException.class, () -> c.initFileUpload("huge.bin", Long.MAX_VALUE, 4));
+        assertThrows(IllegalArgumentException.class, () -> c.initFileUpload("huge.bin", Long.MAX_VALUE, 4, 0));
     }
 }

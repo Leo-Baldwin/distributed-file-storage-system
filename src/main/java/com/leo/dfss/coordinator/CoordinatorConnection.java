@@ -72,6 +72,8 @@ public class CoordinatorConnection extends Thread {
                         case "NODE_REGISTER" -> handleNodeRegister(header, writer);
                         case "NODE_HEARTBEAT" -> handleNodeHeartbeat(header, writer);
                         case "NODE_CHUNKS_ADDED" -> handleChunksAdded(header, received.getBody(), writer);
+                        case "NODE_CHUNKS_REMOVED" -> handleChunksRemoved(header, received.getBody(), writer);
+                        case "STATUS_REQUEST" -> handleStatus(writer);
                         case "QUIT" -> {
                             writer.send(new Message("GOODBYE", "Closing connection"), null);
                             running = false;
@@ -139,7 +141,8 @@ public class CoordinatorConnection extends Thread {
 
         CoordinatorServer.UploadPlan plan;
         try {
-            plan = coordinator.initFileUpload(filename, request.totalSizeBytes(), request.chunkSizeBytes());
+            plan = coordinator.initFileUpload(filename, request.totalSizeBytes(), request.chunkSizeBytes(),
+                    request.copies());
         } catch (IllegalStateException e) {
             // e.g. no storage nodes are UP
             writer.send(new Message("ERROR", e.getMessage()), null);
@@ -271,9 +274,9 @@ public class CoordinatorConnection extends Thread {
             return;
         }
 
-        NodeHeartbeatAck ack = new NodeHeartbeatAck();
-        ack.setStatus("OK");
-        ack.setServerTimeEpochMs(System.currentTimeMillis());
+        // Hand the node any repair work waiting for it
+        NodeHeartbeatAck ack = new NodeHeartbeatAck("OK", System.currentTimeMillis(),
+                coordinator.takeRepairTasks(hb.getNodeId()));
         writer.send(new Message("NODE_HEARTBEAT_ACK", gson.toJson(ack)), null);
     }
 
@@ -288,6 +291,41 @@ public class CoordinatorConnection extends Thread {
             return;
         }
         writer.send(new Message("NODE_CHUNKS_ACK", String.valueOf(hashes.size())), null);
+    }
+
+    /**
+     * Handles NODE_CHUNKS_REMOVED: the body lists chunk hashes the node no longer holds.
+     */
+    private void handleChunksRemoved(Message header, byte[] body, TcpMessageWriter writer) throws IOException {
+        NodeChunksRemoved msg = parse(header, NodeChunksRemoved.class);
+        List<String> hashes = ChunkHashes.unpack(body);
+        if (!coordinator.chunksRemoved(msg.nodeId(), msg.sessionId(), hashes)) {
+            writer.send(new Message("ERROR", "Unknown node or stale session: " + msg.nodeId()), null);
+            return;
+        }
+        writer.send(new Message("NODE_CHUNKS_ACK", String.valueOf(hashes.size())), null);
+    }
+
+    /**
+     * Handles STATUS_REQUEST: nodes with their state, and replication health.
+     */
+    private void handleStatus(TcpMessageWriter writer) throws IOException {
+        long now = System.currentTimeMillis();
+        long lostAfter = coordinator.getConfig().lostAfterMs();
+        List<StatusResponse.NodeStatus> nodes = new ArrayList<>();
+        for (NodeInfo n : coordinator.getNodes().values()) {
+            String state = n.getStatus() == NodeInfo.Status.UP ? "UP" : n.isLost(now, lostAfter) ? "LOST" : "DOWN";
+            nodes.add(new StatusResponse.NodeStatus(n.getNodeId(), n.getHost(), n.getPort(), n.getFailureDomain(),
+                    state, coordinator.getChunkLocations().chunkCount(n.getNodeId()), n.getFreeBytes(),
+                    n.getCapacityBytes(), n.getLastSeenEpochMs()));
+        }
+        nodes.sort(java.util.Comparator.comparing(StatusResponse.NodeStatus::failureDomain)
+                .thenComparing(StatusResponse.NodeStatus::nodeId));
+
+        RepairPlanner.Health h = coordinator.health();
+        StatusResponse response = new StatusResponse(nodes, h.chunks(), h.healthy(), h.underReplicated(),
+                h.unavailable(), h.repairsInFlight(), h.repairsCompleted(), h.repairsAbandoned());
+        writer.send(new Message("STATUS_RESPONSE", gson.toJson(response)), null);
     }
 
     public void shutdown() {

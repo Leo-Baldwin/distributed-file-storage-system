@@ -41,6 +41,20 @@ class DfsCliTest {
     }
 
     @Test
+    void status_reportsNodesAndHealth() throws Exception {
+        try (TestCluster cluster = TestCluster.start(tempDir.resolve("cluster"), 2)) {
+            String coordinator = "localhost:" + cluster.coordinator.getPort();
+            Path input = Files.write(tempDir.resolve("s.bin"), new byte[]{1, 2, 3});
+            assertEquals(0, Dfs.run("put", "--coordinator", coordinator, "--copies", "2", input.toString()));
+            cluster.coordinator.runRepairCycle();
+
+            String out = captureStdout(() -> assertEquals(0, Dfs.run("status", "--coordinator", coordinator)));
+            assertTrue(out.contains("test-domain-1") && out.contains("test-domain-2"), out);
+            assertTrue(out.contains("1 total, 1 healthy, 0 under-replicated, 0 unavailable"), out);
+        }
+    }
+
+    @Test
     void badInput_givesNonZeroExitCode() {
         assertNotEquals(0, Dfs.run("put", "--coordinator", "no-port-here", "x"));
         assertNotEquals(0, Dfs.run("get"));          // missing FILE_ID

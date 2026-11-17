@@ -16,6 +16,8 @@ import java.util.Objects;
  * @param failureDomain       label for what fails together (usually one per machine); copies of
  *                            a file should land in different domains
  * @param heartbeatIntervalMs how often to send heartbeats
+ * @param scrubIntervalMs     pause between full background integrity scans (0 disables scrubbing)
+ * @param scrubBytesPerSecond read-rate limit for scrubbing, so it never starves real traffic
  */
 public record NodeConfig(int port,
                          Path dataDir,
@@ -23,10 +25,14 @@ public record NodeConfig(int port,
                          String coordinatorHost,
                          int coordinatorPort,
                          String failureDomain,
-                         long heartbeatIntervalMs) {
+                         long heartbeatIntervalMs,
+                         long scrubIntervalMs,
+                         long scrubBytesPerSecond) {
 
     public static final int DEFAULT_PORT = 9100;
     public static final long DEFAULT_HEARTBEAT_INTERVAL_MS = 5_000;
+    public static final long DEFAULT_SCRUB_INTERVAL_MS = 6 * 60 * 60_000;   // 6 hours between scans
+    public static final long DEFAULT_SCRUB_BYTES_PER_SECOND = 20L * 1024 * 1024; // 20 MiB/s
 
     public NodeConfig {
         if (port < 0 || port > 65_535) throw new IllegalArgumentException("port out of range: " + port);
@@ -36,6 +42,8 @@ public record NodeConfig(int port,
         Objects.requireNonNull(dataDir, "dataDir");
         Objects.requireNonNull(coordinatorHost, "coordinatorHost");
         if (heartbeatIntervalMs <= 0) throw new IllegalArgumentException("heartbeatIntervalMs must be positive");
+        if (scrubIntervalMs < 0) throw new IllegalArgumentException("scrubIntervalMs must not be negative");
+        if (scrubBytesPerSecond <= 0) throw new IllegalArgumentException("scrubBytesPerSecond must be positive");
         if (advertiseHost != null && advertiseHost.isBlank()) advertiseHost = null;
         if (failureDomain == null || failureDomain.isBlank()) failureDomain = localHostName();
     }
@@ -43,13 +51,13 @@ public record NodeConfig(int port,
     /** A node on the given port and data directory, talking to a Coordinator on localhost. */
     public static NodeConfig local(int port, Path dataDir, int coordinatorPort) {
         return new NodeConfig(port, dataDir, null, "localhost", coordinatorPort, null,
-                DEFAULT_HEARTBEAT_INTERVAL_MS);
+                DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_SCRUB_INTERVAL_MS, DEFAULT_SCRUB_BYTES_PER_SECOND);
     }
 
     /** Returns a copy with a different failure domain. */
     public NodeConfig withFailureDomain(String domain) {
         return new NodeConfig(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, domain,
-                heartbeatIntervalMs);
+                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond);
     }
 
     private static String localHostName() {

@@ -31,6 +31,25 @@ public final class ChunkLocations {
         }
     }
 
+    /** Records that {@code nodeId} no longer holds each of {@code hashes}. */
+    public synchronized void remove(String nodeId, Collection<String> hashes) {
+        Set<String> held = hashesByNode.get(nodeId);
+        if (held == null) {
+            return;
+        }
+        for (String hash : hashes) {
+            if (held.remove(hash)) {
+                Set<String> nodes = nodesByHash.get(hash);
+                if (nodes != null) {
+                    nodes.remove(nodeId);
+                    if (nodes.isEmpty()) {
+                        nodesByHash.remove(hash);
+                    }
+                }
+            }
+        }
+    }
+
     /** Forgets everything {@code nodeId} held, before it re-sends its full inventory. */
     public synchronized void clearNode(String nodeId) {
         Set<String> held = hashesByNode.remove(nodeId);

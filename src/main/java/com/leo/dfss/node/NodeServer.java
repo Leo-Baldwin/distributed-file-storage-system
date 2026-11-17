@@ -5,7 +5,11 @@ import com.leo.dfss.config.CoordinatorConfig;
 import com.leo.dfss.common.ChunkHashes;
 import com.leo.dfss.config.NodeConfig;
 import com.leo.dfss.protocol.Message;
+import com.leo.dfss.client.NodeSession;
 import com.leo.dfss.protocol.NodeChunksAdded;
+import com.leo.dfss.protocol.NodeChunksRemoved;
+import com.leo.dfss.protocol.NodeHeartbeatAck;
+import com.leo.dfss.protocol.ReplicateTask;
 import com.leo.dfss.protocol.NodeHeartbeat;
 import com.leo.dfss.protocol.NodeRegisterAck;
 import com.leo.dfss.protocol.NodeRegisterRequest;
@@ -24,6 +28,8 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
@@ -51,8 +57,17 @@ public class NodeServer {
     private final String nodeId; // Persistent across restarts, stored in <dataDir>/node-id
     private final ChunkStore chunkStore;
 
-    // Hashes of chunks stored since they were last reported to the Coordinator
+    // Hashes of chunks stored, or removed, since they were last reported to the Coordinator
     private final LinkedBlockingQueue<String> unreportedChunks = new LinkedBlockingQueue<>();
+    private final LinkedBlockingQueue<String> unreportedRemovals = new LinkedBlockingQueue<>();
+
+    // Runs repair tasks from the Coordinator (pushing chunks to other nodes)
+    private final ExecutorService repairWorkers = Executors.newFixedThreadPool(2, r -> {
+        Thread t = new Thread(r, "NodeRepair");
+        t.setDaemon(true);
+        return t;
+    });
+    private Thread scrubThread;
 
     private final CopyOnWriteArrayList<NodeConnection> connections = new CopyOnWriteArrayList<>();
 
@@ -128,6 +143,7 @@ public class NodeServer {
             System.out.println("NodeServer listening on port " + socket.getLocalPort());
 
             startCoordinatorClient();
+            startScrubber();
 
             int nextConnectionId = 1;
 
@@ -189,6 +205,12 @@ public class NodeServer {
                             batch.add(first);
                             unreportedChunks.drainTo(batch, INVENTORY_BATCH - 1);
                             sendChunksAdded(reader, writer, batch);
+                        }
+                        if (!unreportedRemovals.isEmpty()) {
+                            List<String> removed = new ArrayList<>();
+                            unreportedRemovals.drainTo(removed, INVENTORY_BATCH);
+                            sendChunkReport(reader, writer, "NODE_CHUNKS_REMOVED",
+                                    gson.toJson(new NodeChunksRemoved(nodeId, sessionId)), removed);
                         }
                     }
 
@@ -259,8 +281,12 @@ public class NodeServer {
     /** Sends one NODE_CHUNKS_ADDED batch and requires an acknowledgement. */
     private void sendChunksAdded(TcpMessageReader reader, TcpMessageWriter writer, List<String> hashes)
             throws IOException {
-        writer.send(new Message("NODE_CHUNKS_ADDED", gson.toJson(new NodeChunksAdded(nodeId, sessionId))),
-                ChunkHashes.pack(hashes));
+        sendChunkReport(reader, writer, "NODE_CHUNKS_ADDED", gson.toJson(new NodeChunksAdded(nodeId, sessionId)), hashes);
+    }
+
+    private void sendChunkReport(TcpMessageReader reader, TcpMessageWriter writer, String type, String json,
+                                 List<String> hashes) throws IOException {
+        writer.send(new Message(type, json), ChunkHashes.pack(hashes));
         ReceivedMessage ack = reader.read();
         if (ack == null || !"NODE_CHUNKS_ACK".equals(ack.getHeader().getType())) {
             throw new IOException("Chunk report not acknowledged: " +
@@ -286,6 +312,87 @@ public class NodeServer {
             throw new IOException("Heartbeat not acknowledged: " +
                     (ack == null ? "connection closed" : ack.getHeader().getData()));
         }
+        NodeHeartbeatAck hbAck = gson.fromJson(ack.getHeader().getData(), NodeHeartbeatAck.class);
+        if (hbAck.tasks() != null) {
+            for (ReplicateTask task : hbAck.tasks()) {
+                repairWorkers.submit(() -> replicate(task));
+            }
+        }
+    }
+
+    /**
+     * Carries out a repair task: pushes this node's copy of a chunk to another node. The copy is
+     * verified first; a missing or corrupt copy is reported as removed instead of being spread.
+     */
+    private void replicate(ReplicateTask task) {
+        try {
+            if (!ChunkHashes.isValid(task.hash())) {
+                return;
+            }
+            byte[] bytes = chunkStore.get(task.hash());
+            if (bytes == null || !ChunkHashes.sha256Hex(bytes).equals(task.hash())) {
+                chunkStore.deleteIfCorrupt(task.hash());
+                unreportedRemovals.add(task.hash());
+                return;
+            }
+            try (NodeSession target = NodeSession.open(task.targetHost(), task.targetPort())) {
+                target.uploadChunk(task.hash(), bytes);
+            }
+        } catch (IOException | RuntimeException e) {
+            // The Coordinator notices the copy never arrived and retries, possibly via another holder
+            System.out.println("Repair of " + task.hash() + " to " + task.targetNodeId() + " failed: " + e.getMessage());
+        }
+    }
+
+    private void startScrubber() {
+        if (config.scrubIntervalMs() == 0) {
+            return;
+        }
+        scrubThread = new Thread(() -> {
+            while (running) {
+                try {
+                    Thread.sleep(config.scrubIntervalMs());
+                    scrubNow();
+                } catch (InterruptedException e) {
+                    return;
+                } catch (IOException | RuntimeException e) {
+                    System.out.println("Scrub failed: " + e.getMessage());
+                }
+            }
+        }, "NodeScrubber-" + nodeId);
+        scrubThread.setDaemon(true);
+        scrubThread.start();
+    }
+
+    /**
+     * Re-verifies every stored chunk against its hash, at most {@code scrubBytesPerSecond}.
+     * Corrupt copies (bit rot, a bad disk sector) are deleted and reported to the Coordinator,
+     * whose repair loop then restores the copy from a healthy holder.
+     *
+     * @return number of corrupt chunks found
+     */
+    public int scrubNow() throws IOException, InterruptedException {
+        int corrupt = 0;
+        long budgetStart = System.nanoTime();
+        long bytesThisWindow = 0;
+        for (String hash : chunkStore.listHashes()) {
+            if (!running) {
+                break;
+            }
+            if (chunkStore.deleteIfCorrupt(hash)) {
+                corrupt++;
+                unreportedRemovals.add(hash);
+                System.out.println("Scrub: chunk " + hash + " was corrupt; deleted and reported");
+            }
+            // Rate limit: sleep whenever we're ahead of the allowed read rate
+            bytesThisWindow += chunkStore.sizeOf(hash);
+            long elapsedNs = System.nanoTime() - budgetStart;
+            long allowedNs = bytesThisWindow * 1_000_000_000L / config.scrubBytesPerSecond();
+            if (allowedNs > elapsedNs) {
+                Thread.sleep((allowedNs - elapsedNs) / 1_000_000);
+            }
+        }
+        return corrupt;
     }
 
     /** Total or usable space on the disk holding the data directory, or 0 if unknown. */
@@ -359,6 +466,10 @@ public class NodeServer {
      */
     public void shutdown() {
         running = false;
+        repairWorkers.shutdownNow();
+        if (scrubThread != null) {
+            scrubThread.interrupt();
+        }
         try {
             if (serverSocket != null) serverSocket.close();
         } catch (IOException ignored) {

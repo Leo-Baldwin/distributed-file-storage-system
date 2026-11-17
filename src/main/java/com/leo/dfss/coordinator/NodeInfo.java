@@ -142,6 +142,22 @@ public class NodeInfo {
     }
 
     /**
+     * @return true if the node has been DOWN for longer than {@code lostAfterMs}: its copies no
+     * longer count and are recreated elsewhere
+     */
+    public boolean isLost(long nowEpochMs, long lostAfterMs) {
+        return status == Status.DOWN && nowEpochMs - lastSeenEpochMs > lostAfterMs;
+    }
+
+    /**
+     * @return true if copies on this node count towards a chunk's copy target: it is UP, or DOWN
+     * but still within the grace period (so a reboot doesn't trigger a flood of repairs)
+     */
+    public boolean copiesCount(long nowEpochMs, long lostAfterMs) {
+        return !isLost(nowEpochMs, lostAfterMs);
+    }
+
+    /**
      * Marks the node as {@link Status#DOWN}. Typically called by the heartbeat sweeper.
      */
     public void markDown() {

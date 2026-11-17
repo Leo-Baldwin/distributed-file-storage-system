@@ -11,22 +11,29 @@ import java.util.Objects;
  * @param replicationFactor  number of copies of each chunk to place, each on a different failure domain
  * @param heartbeatTimeoutMs a node with no heartbeat for this long is marked DOWN
  * @param sweepIntervalMs    how often the heartbeat sweeper runs
+ * @param lostAfterMs        a node DOWN for this long is considered lost: its copies stop counting
+ *                           and are recreated elsewhere (a grace period so a reboot doesn't
+ *                           trigger a flood of repairs)
+ * @param repairIntervalMs   how often the repair loop looks for chunks with too few copies
  */
 public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
-                                long heartbeatTimeoutMs, long sweepIntervalMs) {
+                                long heartbeatTimeoutMs, long sweepIntervalMs,
+                                long lostAfterMs, long repairIntervalMs) {
 
     public static final int DEFAULT_PORT = 9000;
     public static final Path DEFAULT_DATA_DIR = Path.of("coordinator-data");
     public static final int DEFAULT_REPLICATION_FACTOR = 3;
     public static final long DEFAULT_HEARTBEAT_TIMEOUT_MS = 15_000;
     public static final long DEFAULT_SWEEP_INTERVAL_MS = 5_000;
+    public static final long DEFAULT_LOST_AFTER_MS = 10 * 60_000;      // 10 minutes
+    public static final long DEFAULT_REPAIR_INTERVAL_MS = 5_000;
 
     public CoordinatorConfig {
         if (port < 0 || port > 65_535) throw new IllegalArgumentException("port out of range: " + port);
         Objects.requireNonNull(dataDir, "dataDir");
         if (replicationFactor < 1) throw new IllegalArgumentException("replicationFactor must be >= 1");
-        if (heartbeatTimeoutMs <= 0 || sweepIntervalMs <= 0) {
-            throw new IllegalArgumentException("heartbeat timeout and sweep interval must be positive");
+        if (heartbeatTimeoutMs <= 0 || sweepIntervalMs <= 0 || lostAfterMs < 0 || repairIntervalMs <= 0) {
+            throw new IllegalArgumentException("timeouts and intervals must be positive");
         }
     }
 
@@ -37,7 +44,8 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
     /** Default settings on the given port and data directory. */
     public static CoordinatorConfig of(int port, Path dataDir) {
         return new CoordinatorConfig(port, dataDir, DEFAULT_REPLICATION_FACTOR,
-                DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_SWEEP_INTERVAL_MS);
+                DEFAULT_HEARTBEAT_TIMEOUT_MS, DEFAULT_SWEEP_INTERVAL_MS,
+                DEFAULT_LOST_AFTER_MS, DEFAULT_REPAIR_INTERVAL_MS);
     }
 
     /** @return the SQLite metadata file inside {@link #dataDir} */

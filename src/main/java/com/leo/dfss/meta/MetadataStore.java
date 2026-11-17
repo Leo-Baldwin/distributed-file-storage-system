@@ -11,6 +11,8 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.List;
 import java.util.Optional;
 
@@ -79,8 +81,15 @@ public final class MetadataStore implements AutoCloseable {
                     chunk_size   INTEGER NOT NULL,
                     status       TEXT NOT NULL,
                     created_ms   INTEGER NOT NULL,
-                    committed_ms INTEGER
+                    committed_ms INTEGER,
+                    copies       INTEGER NOT NULL DEFAULT 3
                 )""");
+        // Databases created before per-file copy counts existed lack the column
+        try (ResultSet rs = st.executeQuery("SELECT 1 FROM pragma_table_info('files') WHERE name = 'copies'")) {
+            if (!rs.next()) {
+                st.execute("ALTER TABLE files ADD COLUMN copies INTEGER NOT NULL DEFAULT 3");
+            }
+        }
         st.execute("""
                 CREATE TABLE IF NOT EXISTS file_chunks (
                     file_id     TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
@@ -134,13 +143,14 @@ public final class MetadataStore implements AutoCloseable {
     /** Records a new file in the UPLOADING state. */
     public synchronized void insertFile(FileMetadata f) {
         try (PreparedStatement ps = db.prepareStatement(
-                "INSERT INTO files (file_id, name, size_bytes, chunk_size, status, created_ms) VALUES (?, ?, ?, ?, ?, ?)")) {
+                "INSERT INTO files (file_id, name, size_bytes, chunk_size, status, created_ms, copies) VALUES (?, ?, ?, ?, ?, ?, ?)")) {
             ps.setString(1, f.fileId());
             ps.setString(2, f.fileName());
             ps.setLong(3, f.totalSizeBytes());
             ps.setInt(4, f.chunkSizeBytes());
             ps.setString(5, f.status().name());
             ps.setLong(6, f.createdEpochMs());
+            ps.setInt(7, f.copies());
             ps.executeUpdate();
         } catch (SQLException e) {
             throw new MetadataException("insertFile", e);
@@ -149,14 +159,14 @@ public final class MetadataStore implements AutoCloseable {
 
     public synchronized Optional<FileMetadata> getFile(String fileId) {
         try (PreparedStatement ps = db.prepareStatement(
-                "SELECT file_id, name, size_bytes, chunk_size, status, created_ms FROM files WHERE file_id = ?")) {
+                "SELECT file_id, name, size_bytes, chunk_size, status, created_ms, copies FROM files WHERE file_id = ?")) {
             ps.setString(1, fileId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
                     return Optional.empty();
                 }
                 return Optional.of(new FileMetadata(rs.getString(1), rs.getString(2), rs.getLong(3), rs.getInt(4),
-                        FileMetadata.Status.valueOf(rs.getString(5)), rs.getLong(6)));
+                        FileMetadata.Status.valueOf(rs.getString(5)), rs.getLong(6), rs.getInt(7)));
             }
         } catch (SQLException e) {
             throw new MetadataException("getFile", e);
@@ -219,6 +229,27 @@ public final class MetadataStore implements AutoCloseable {
             throw new MetadataException("getFileChunks", e);
         }
         return hashes;
+    }
+
+    /**
+     * For every chunk used by a committed file, how many copies it needs: the highest copy count
+     * of any file using it (a chunk shared by a 2-copy and a 4-copy file needs 4).
+     */
+    public synchronized Map<String, Integer> loadRequiredCopies() {
+        Map<String, Integer> required = new HashMap<>();
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("""
+                     SELECT fc.hash, MAX(f.copies) FROM file_chunks fc
+                     JOIN files f ON f.file_id = fc.file_id
+                     WHERE f.status = 'COMPLETE'
+                     GROUP BY fc.hash""")) {
+            while (rs.next()) {
+                required.put(rs.getString(1), rs.getInt(2));
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("loadRequiredCopies", e);
+        }
+        return required;
     }
 
     @Override

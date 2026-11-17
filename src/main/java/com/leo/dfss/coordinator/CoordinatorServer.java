@@ -45,9 +45,16 @@ public class CoordinatorServer {
      */
     public static final int MAX_HOLDERS_LISTED = 6;
 
+    /** Most copies a file may ask for. */
+    public static final int MAX_COPIES = 16;
+
     private final CoordinatorConfig config;
     private final MetadataStore store;
     private final ChunkLocations locations = new ChunkLocations();
+
+    // For every chunk of a committed file: how many copies it must have (the repair loop's checklist)
+    private final Map<String, Integer> requiredCopies = new ConcurrentHashMap<>();
+    private final RepairPlanner repairPlanner;
 
     // Node registry: nodeId -> NodeInfo (restored from the store at startup, all DOWN until they register)
     private final Map<String, NodeInfo> nodes = new ConcurrentHashMap<>();
@@ -81,6 +88,8 @@ public class CoordinatorServer {
             nodes.put(n.nodeId(), NodeInfo.restored(n.nodeId(), n.host(), n.port(), n.capacityBytes(),
                     n.failureDomain(), n.freeBytes(), n.lastSeenEpochMs()));
         }
+        requiredCopies.putAll(store.loadRequiredCopies());
+        repairPlanner = new RepairPlanner(this, config.lostAfterMs());
     }
 
     public static void main(String[] args) {
@@ -102,6 +111,7 @@ public class CoordinatorServer {
                     + " (replication factor " + config.replicationFactor() + ")");
 
             startNodeSweeper();
+            startRepairLoop();
 
             int nextConnectionId = 1;
 
@@ -208,6 +218,45 @@ public class CoordinatorServer {
         }, config.sweepIntervalMs(), config.sweepIntervalMs(), TimeUnit.MILLISECONDS);
     }
 
+    /**
+     * Runs the self-healing loop on the sweeper thread. Copies on nodes restored from disk (DOWN
+     * until they re-register) still count until they are lost, so a Coordinator restart doesn't
+     * trigger a flood of repairs.
+     */
+    private void startRepairLoop() {
+        sweeper.scheduleWithFixedDelay(() -> {
+            try {
+                repairPlanner.runCycle(System.currentTimeMillis());
+            } catch (RuntimeException e) {
+                System.out.println("Repair cycle failed: " + e); // keep the loop alive
+            }
+        }, config.repairIntervalMs(), config.repairIntervalMs(), TimeUnit.MILLISECONDS);
+    }
+
+    /** @return repair tasks waiting for this node; handed out in its heartbeat reply */
+    public List<com.leo.dfss.protocol.ReplicateTask> takeRepairTasks(String nodeId) {
+        return repairPlanner.drainTasks(nodeId);
+    }
+
+    /** Runs one repair cycle now (tests and diagnostics; normally it runs on a schedule). */
+    public void runRepairCycle() {
+        repairPlanner.runCycle(System.currentTimeMillis());
+    }
+
+    /** @return a snapshot of replication health */
+    public RepairPlanner.Health health() {
+        return repairPlanner.health(System.currentTimeMillis());
+    }
+
+    /** @return chunk hash → copies required, for every chunk of a committed file (live view) */
+    Map<String, Integer> requiredCopies() {
+        return requiredCopies;
+    }
+
+    public CoordinatorConfig getConfig() {
+        return config;
+    }
+
     // ------------------------------------------------------------------ files
 
     /**
@@ -225,24 +274,28 @@ public class CoordinatorServer {
      * @throws IllegalStateException    if no storage nodes are UP
      * @throws IllegalArgumentException if the file would have too many chunks
      */
-    public UploadPlan initFileUpload(String filename, long totalSizeBytes, int chunkSizeBytes) {
+    public UploadPlan initFileUpload(String filename, long totalSizeBytes, int chunkSizeBytes, int copies) {
         if (FileMetadata.totalChunks(totalSizeBytes, chunkSizeBytes) > MAX_CHUNKS_PER_FILE) {
             throw new IllegalArgumentException("File would have more than " + MAX_CHUNKS_PER_FILE
                     + " chunks; use a larger chunk size");
         }
+        if (copies < 0 || copies > MAX_COPIES) {
+            throw new IllegalArgumentException("copies must be between 1 and " + MAX_COPIES + " (0 for the default)");
+        }
+        int wanted = copies == 0 ? config.replicationFactor() : copies;
 
-        List<NodeInfo> targets = selectPlacement(config.replicationFactor());
+        List<NodeInfo> targets = selectPlacement(wanted);
         if (targets.isEmpty()) {
             throw new IllegalStateException("No active storage nodes available");
         }
         String warning = null;
-        if (targets.size() < config.replicationFactor()) {
-            warning = "Only " + targets.size() + " failure domain(s) available, so this file gets "
-                    + targets.size() + " of " + config.replicationFactor() + " copies";
+        if (targets.size() < wanted) {
+            warning = "Only " + targets.size() + " failure domain(s) available, so this file starts with "
+                    + targets.size() + " of " + wanted + " copies; the rest are added when more hosts join";
         }
 
         FileMetadata file = new FileMetadata(UUID.randomUUID().toString(), filename, totalSizeBytes,
-                chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis());
+                chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), wanted);
         store.insertFile(file);
 
         System.out.println("Upload started: " + file.fileName() + " (" + file.fileId() + ") -> "
@@ -257,9 +310,20 @@ public class CoordinatorServer {
      * - domains ordered by that free space, so new data goes where there is most room.
      */
     List<NodeInfo> selectPlacement(int copies) {
+        return selectPlacement(copies, java.util.Set.of(), java.util.Set.of());
+    }
+
+    /**
+     * As {@link #selectPlacement(int)}, but never choosing a node in {@code excludedDomains} or
+     * listed in {@code excludedNodes} (used by repair: skip hosts that already hold the chunk).
+     */
+    List<NodeInfo> selectPlacement(int copies, java.util.Set<String> excludedDomains,
+                                   java.util.Set<String> excludedNodes) {
         Map<String, NodeInfo> bestPerDomain = new HashMap<>();
         for (NodeInfo node : nodes.values()) {
-            if (node.getStatus() != NodeInfo.Status.UP) {
+            if (node.getStatus() != NodeInfo.Status.UP
+                    || excludedDomains.contains(node.getFailureDomain())
+                    || excludedNodes.contains(node.getNodeId())) {
                 continue;
             }
             bestPerDomain.merge(node.getFailureDomain(), node,
@@ -305,6 +369,10 @@ public class CoordinatorServer {
 
         if (!store.commitFile(fileId, chunkHashes, System.currentTimeMillis())) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + fileId);
+        }
+        // From now on the repair loop keeps these chunks at the file's copy count
+        for (String hash : chunkHashes) {
+            requiredCopies.merge(hash, file.get().copies(), Math::max);
         }
         System.out.println("Committed " + file.get().fileName() + " (" + fileId + "), "
                 + chunkHashes.size() + " chunk(s)");
@@ -393,6 +461,21 @@ public class CoordinatorServer {
             return false;
         }
         locations.add(nodeId, hashes);
+        return true;
+    }
+
+    /**
+     * Handles NODE_CHUNKS_REMOVED: the node no longer holds these chunks (e.g. scrubbing found
+     * them corrupt). The repair loop then restores the missing copies.
+     *
+     * @return false if the node is unknown or the session is stale
+     */
+    public boolean chunksRemoved(String nodeId, String sessionId, List<String> hashes) {
+        NodeInfo node = nodes.get(nodeId);
+        if (node == null || !node.isSession(sessionId)) {
+            return false;
+        }
+        locations.remove(nodeId, hashes);
         return true;
     }
 

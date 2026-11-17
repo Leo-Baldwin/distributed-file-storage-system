@@ -37,9 +37,19 @@ public class ChunkStore {
     private final Path baseDir;
     private final Path chunksDir;
 
+    // Striped locks so a write and a scrub check of the same chunk can't interleave
+    private final Object[] locks = new Object[64];
+
     public ChunkStore(Path baseDir) {
         this.baseDir = baseDir;
         this.chunksDir = baseDir.resolve("chunks");
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
+    }
+
+    private Object lockFor(String hash) {
+        return locks[Integer.parseInt(hash.substring(0, 2), 16) % locks.length];
     }
 
     /**
@@ -59,6 +69,12 @@ public class ChunkStore {
                     + ", got " + actual + ")");
         }
 
+        synchronized (lockFor(hash)) {
+            return putLocked(hash, data);
+        }
+    }
+
+    private boolean putLocked(String hash, byte[] data) throws IOException {
         Path target = pathFor(hash);
         if (Files.exists(target) && isIntact(target, hash)) {
             return false; // identical content already stored, and the stored copy is good
@@ -88,6 +104,23 @@ public class ChunkStore {
             Files.deleteIfExists(temp);
         }
         return true;
+    }
+
+    /**
+     * Checks a stored chunk against its hash and deletes it if it is damaged.
+     *
+     * @return true if the chunk was present but corrupt (and has now been deleted)
+     */
+    public boolean deleteIfCorrupt(String hash) throws IOException {
+        ChunkHashes.requireValid(hash);
+        synchronized (lockFor(hash)) {
+            Path path = pathFor(hash);
+            if (!Files.exists(path) || isIntact(path, hash)) {
+                return false;
+            }
+            Files.deleteIfExists(path);
+            return true;
+        }
     }
 
     /** @return true if the file at {@code path} hashes to {@code hash} */
@@ -122,6 +155,15 @@ public class ChunkStore {
             return Files.readAllBytes(pathFor(hash));
         } catch (NoSuchFileException e) {
             return null;
+        }
+    }
+
+    /** @return the stored size of a chunk in bytes, or 0 if it isn't held */
+    public long sizeOf(String hash) {
+        try {
+            return ChunkHashes.isValid(hash) ? Files.size(pathFor(hash)) : 0;
+        } catch (IOException e) {
+            return 0;
         }
     }
 
