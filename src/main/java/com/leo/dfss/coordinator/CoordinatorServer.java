@@ -134,7 +134,9 @@ public class CoordinatorServer {
         System.out.println("Starting CoordinatorServer (metadata " + config.metadataFile().toAbsolutePath()
                 + ", " + nodes.size() + " known node(s))");
 
-        try (ServerSocket socket = new ServerSocket(config.port())) {
+        // Verified: on macOS another program can silently receive local connections to our port
+        try (com.leo.dfss.transport.VerifiedListener listener = com.leo.dfss.transport.VerifiedListener.open(config.port())) {
+            ServerSocket socket = listener.socket();
             serverSocket = socket;
             ready.countDown();
             System.out.println("CoordinatorServer listening on port: " + socket.getLocalPort()
@@ -147,7 +149,7 @@ public class CoordinatorServer {
             int nextConnectionId = 1;
 
             while (running) {
-                Socket client = socket.accept();
+                Socket client = listener.accept();
 
                 // Create a per-connection handler thread (one thread per client socket)
                 CoordinatorConnection connection =

@@ -95,10 +95,27 @@ class DfsCliTest {
         assertNotEquals(0, Dfs.run("no-such-command"));
     }
 
+    /**
+     * Captures what this thread prints. The in-process cluster's nodes print log lines from their
+     * own threads at any moment; those pass through to the real stdout instead of polluting the
+     * command's output.
+     */
     private static String captureStdout(Runnable r) {
         PrintStream original = System.out;
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
-        System.setOut(new PrintStream(buf, true, StandardCharsets.UTF_8));
+        Thread capturing = Thread.currentThread();
+        java.io.OutputStream byThread = new java.io.OutputStream() {
+            @Override
+            public void write(int b) {
+                if (Thread.currentThread() == capturing) buf.write(b); else original.write(b);
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+                if (Thread.currentThread() == capturing) buf.write(b, off, len); else original.write(b, off, len);
+            }
+        };
+        System.setOut(new PrintStream(byThread, true, StandardCharsets.UTF_8));
         try {
             r.run();
         } finally {

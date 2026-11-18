@@ -53,6 +53,8 @@ public final class Handshake {
     private static final Gson GSON = new Gson();
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final int HANDSHAKE_TIMEOUT_MS = 10_000;
+    /** How long a client waits for a server's greeting and authentication replies. */
+    public static final int GREETING_TIMEOUT_MS = 10_000;
     private static final int MAX_PREAUTH_HEADER_BYTES = 1024;
     static final int MAX_PENDING_HANDSHAKES = 64;
 
@@ -145,6 +147,31 @@ public final class Handshake {
      * @throws IOException if authentication fails in either direction, or the server requires a
      *                     token the client doesn't have (or vice versa)
      */
+    public static void client(java.net.Socket socket, TcpMessageReader reader, TcpMessageWriter writer, ClusterToken token)
+            throws IOException {
+        client(socket, reader, writer, token, GREETING_TIMEOUT_MS);
+    }
+
+    /**
+     * Client side over {@code socket}: waits at most {@code greetingTimeoutMs} for the server's
+     * replies, then restores the socket's normal timeout. Something that accepts connections but
+     * never greets us is not a DFS server (e.g. another program on the same port), and that
+     * deserves a clear error rather than a long silent wait.
+     */
+    public static void client(java.net.Socket socket, TcpMessageReader reader, TcpMessageWriter writer, ClusterToken token,
+                              int greetingTimeoutMs) throws IOException {
+        int normal = socket.getSoTimeout();
+        socket.setSoTimeout(greetingTimeoutMs);
+        try {
+            client(reader, writer, token);
+        } catch (java.net.SocketTimeoutException e) {
+            throw new IOException("No reply from " + socket.getRemoteSocketAddress() + " within "
+                    + greetingTimeoutMs / 1000.0 + " s while connecting. It may not be a DFS server:"
+                    + " is another program using that port?", e);
+        }
+        socket.setSoTimeout(normal);
+    }
+
     public static void client(TcpMessageReader reader, TcpMessageWriter writer, ClusterToken token) throws IOException {
         ReceivedMessage msg = reader.read();
         if (msg == null) {

@@ -137,7 +137,9 @@ public class NodeServer {
                 chunkStore.getBaseDir().toAbsolutePath() + ")");
 
         // Bind first so we register the port we actually got (matters when configured with port 0)
-        try (ServerSocket socket = new ServerSocket(config.port())) {
+        // Verified: on macOS another program can silently receive local connections to our port
+        try (com.leo.dfss.transport.VerifiedListener listener = com.leo.dfss.transport.VerifiedListener.open(config.port())) {
+            ServerSocket socket = listener.socket();
             serverSocket = socket;
             ready.countDown();
             System.out.println("NodeServer listening on port " + socket.getLocalPort());
@@ -149,7 +151,7 @@ public class NodeServer {
 
             while (running) {
                 // Blocks until a client connects
-                Socket client = socket.accept();
+                Socket client = listener.accept();
 
                 // One thread per client connection
                 NodeConnection connection = new NodeConnection(client, nextConnectionId++, chunkStore,
@@ -183,7 +185,7 @@ public class NodeServer {
                     TcpMessageWriter writer = new TcpMessageWriter(socket.getOutputStream());
 
                     // WELCOME, then prove (mutually) that we both belong to this cluster
-                    com.leo.dfss.transport.Handshake.client(reader, writer, config.clusterToken());
+                    com.leo.dfss.transport.Handshake.client(socket, reader, writer, config.clusterToken());
 
                     register(reader, writer);
                     sendFullInventory(reader, writer);

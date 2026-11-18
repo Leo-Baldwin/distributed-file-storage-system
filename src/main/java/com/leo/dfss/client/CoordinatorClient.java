@@ -38,7 +38,7 @@ final class CoordinatorClient implements AutoCloseable {
             socket.connect(new InetSocketAddress(config.coordinatorHost(), config.coordinatorPort()), CONNECT_TIMEOUT_MS);
             socket.setSoTimeout(READ_TIMEOUT_MS);
             CoordinatorClient client = new CoordinatorClient(socket);
-            com.leo.dfss.transport.Handshake.client(client.reader, client.writer, config.clusterToken());
+            com.leo.dfss.transport.Handshake.client(socket, client.reader, client.writer, config.clusterToken());
             return client;
         } catch (IOException e) {
             socket.close();

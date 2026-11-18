@@ -35,7 +35,7 @@ class HandshakeTest {
     @Test
     void sameToken_bothSidesAccept() throws Exception {
         ClusterToken token = ClusterToken.generate();
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             CompletableFuture<Boolean> server = serve(listener, token);
             connectAsClient(listener, token);
             assertTrue(server.get(5, TimeUnit.SECONDS));
@@ -44,7 +44,7 @@ class HandshakeTest {
 
     @Test
     void wrongToken_isRejectedByTheServer() throws Exception {
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             CompletableFuture<Boolean> server = serve(listener, ClusterToken.generate());
             IOException e = assertThrows(IOException.class, () -> connectAsClient(listener, ClusterToken.generate()));
             assertTrue(e.getMessage().contains("rejected"), e.getMessage());
@@ -56,7 +56,7 @@ class HandshakeTest {
     void anImpostorServer_cannotFoolTheClient() throws Exception {
         // A fake server that sends a challenge but can't produce the right proof
         ClusterToken real = ClusterToken.generate();
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             CompletableFuture<Void> impostor = CompletableFuture.runAsync(() -> {
                 try (Socket s = listener.accept()) {
                     TcpMessageReader r = new TcpMessageReader(s.getInputStream());
@@ -76,7 +76,7 @@ class HandshakeTest {
 
     @Test
     void aClientExpectingAuthentication_refusesAnOpenServer() throws Exception {
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             serve(listener, null);
             IOException e = assertThrows(IOException.class, () -> connectAsClient(listener, ClusterToken.generate()));
             assertTrue(e.getMessage().contains("does not authenticate"), e.getMessage());
@@ -85,7 +85,7 @@ class HandshakeTest {
 
     @Test
     void aClientWithoutAToken_isToldOneIsNeeded() throws Exception {
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             serve(listener, ClusterToken.generate());
             IOException e = assertThrows(IOException.class, () -> connectAsClient(listener, null));
             assertTrue(e.getMessage().contains("requires a cluster token"), e.getMessage());
@@ -94,7 +94,7 @@ class HandshakeTest {
 
     @Test
     void skippingAuthentication_getsAnErrorAndNothingElse() throws Exception {
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             CompletableFuture<Boolean> server = serve(listener, ClusterToken.generate());
             try (Socket s = new Socket("localhost", listener.getLocalPort())) {
                 TcpMessageReader r = new TcpMessageReader(s.getInputStream());
@@ -112,7 +112,7 @@ class HandshakeTest {
     @Test
     void anImpostorEchoingTheClientsOwnProof_isRejected() throws Exception {
         // Without distinct "client"/"server" labels, a server could just reflect the client's proof
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             CompletableFuture<Void> impostor = CompletableFuture.runAsync(() -> {
                 try (Socket s = listener.accept()) {
                     TcpMessageReader r = new TcpMessageReader(s.getInputStream());
@@ -134,7 +134,7 @@ class HandshakeTest {
 
     @Test
     void beforeAuthenticating_aPeerCannotMakeTheServerAllocateLargeBuffers() throws Exception {
-        try (ServerSocket listener = new ServerSocket(0)) {
+        try (ServerSocket listener = VerifiedListener.open(0).socket()) { // immune to other programs on the port
             CompletableFuture<Boolean> server = serve(listener, ClusterToken.generate());
             try (Socket s = new Socket("localhost", listener.getLocalPort())) {
                 TcpMessageReader r = new TcpMessageReader(s.getInputStream());

@@ -44,7 +44,7 @@ public final class NodeSession implements AutoCloseable {
             socket.connect(new InetSocketAddress(host, port), CONNECT_TIMEOUT_MS);
             socket.setSoTimeout(READ_TIMEOUT_MS);
             NodeSession session = new NodeSession(host + ":" + port, socket);
-            com.leo.dfss.transport.Handshake.client(session.reader, session.writer, clusterToken);
+            com.leo.dfss.transport.Handshake.client(socket, session.reader, session.writer, clusterToken);
             return session;
         } catch (IOException e) {
             socket.close();

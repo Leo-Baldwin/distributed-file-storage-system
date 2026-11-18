@@ -182,7 +182,10 @@ class ReplicationEngineTest {
         cluster.restartNode(traveller);
         cluster.awaitActiveNodes(4);
 
-        TestCluster.awaitTrue(() -> everyChunkHasExactlyLiveCopies(3) && cluster.coordinator.health().tasksInFlight() == 0,
+        // Wait for the removal itself: "exactly 3 copies" is also briefly true before the returning
+        // host has reported its old copies, when nothing has been removed yet
+        TestCluster.awaitTrue(() -> cluster.coordinator.health().surplusRemoved() > 0
+                        && everyChunkHasExactlyLiveCopies(3) && cluster.coordinator.health().tasksInFlight() == 0,
                 () -> "surplus copies were not removed: " + cluster.coordinator.health());
         assertTrue(cluster.coordinator.health().surplusRemoved() > 0);
         assertArrayEquals(Files.readAllBytes(input), download(client, fileId));
