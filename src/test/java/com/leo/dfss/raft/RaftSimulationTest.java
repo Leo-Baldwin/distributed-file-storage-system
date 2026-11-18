@@ -1,6 +1,10 @@
 package com.leo.dfss.raft;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.function.LongFunction;
 
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -18,15 +22,16 @@ import static org.junit.jupiter.api.Assertions.*;
 class RaftSimulationTest {
 
     private static final RaftNode.Settings FAST = new RaftNode.Settings(10, 20, 2, 1000, 16);
-    private static final RaftNode.Settings TINY_SNAPSHOTS = new RaftNode.Settings(10, 20, 2, 5, 4);
+    /** Constant compaction, and snapshots sent in 32-byte pieces so every transfer takes several. */
+    private static final RaftNode.Settings TINY_SNAPSHOTS = new RaftNode.Settings(10, 20, 2, 5, 4, 32);
     private static final RaftNode.Settings SMALL_BATCHES = new RaftNode.Settings(6, 12, 2, 1000, 2);
 
     /** Event rates per step: how often each kind of trouble happens. */
     private record Weather(double propose, double crash, double bounce, double restart, double crashLeader,
-                           double partition, double heal) {
-        static final Weather NORMAL = new Weather(0.15, 0.005, 0, 0.01, 0, 0.005, 0.01);
+                           double partition, double heal, double crashMidWrite) {
+        static final Weather NORMAL = new Weather(0.15, 0.005, 0, 0.01, 0, 0.005, 0.01, 0.003);
         /** Far more frequent failures, aimed at the rare interleavings that break incorrect Raft. */
-        static final Weather STORM = new Weather(0.30, 0.01, 0.03, 0.03, 0.01, 0.02, 0.03);
+        static final Weather STORM = new Weather(0.30, 0.01, 0.03, 0.03, 0.01, 0.02, 0.03, 0.01);
     }
 
     @Test
@@ -100,6 +105,65 @@ class RaftSimulationTest {
         sim.restart(follower);
         sim.healAndCheckConvergence(2000);
         assertTrue(sim.nodes.get(follower).node.snapshotIndex() > 0, "the lagging node received a snapshot");
+        assertTrue(sim.snapshotPiecesSent > 3, "the snapshot travelled in several pieces");
+    }
+
+    @Test
+    void aNodeReturningFromANetworkSplit_doesNotDisruptAWorkingLeader() {
+        RaftSimulation sim = new RaftSimulation(3, 6, FAST);
+        sim.run(60);
+        RaftSimulation.SimNode leader = sim.leader();
+        long term = leader.node.currentTerm();
+        String follower = sim.ids.stream().filter(i -> !i.equals(leader.id)).findFirst().orElseThrow();
+
+        sim.partition(Set.of(follower)); // cut off long enough to time out many times
+        sim.run(300);
+        assertEquals(term, sim.nodes.get(follower).node.currentTerm(),
+                "an isolated node can't win a pre-vote, so it never raises its term");
+        sim.heal();
+        sim.run(100);
+        assertSame(leader, sim.leader(), "the leader keeps its job");
+        assertEquals(term, leader.node.currentTerm());
+        sim.healAndCheckConvergence(500);
+    }
+
+    @Test
+    void aNodeThatOnlyLosesTheLeader_cantTakeOverWhileTheOthersStillHearIt() {
+        // Only the leader-follower link breaks: the follower stops hearing the leader but can still
+        // reach the third node, which can still hear the leader, so it must refuse to help
+        RaftSimulation sim = new RaftSimulation(3, 8, FAST);
+        sim.run(60);
+        RaftSimulation.SimNode leader = sim.leader();
+        long term = leader.node.currentTerm();
+        String follower = sim.ids.stream().filter(i -> !i.equals(leader.id)).findFirst().orElseThrow();
+        sim.cutLink(leader.id, follower);
+        sim.run(300);
+        assertSame(leader, sim.leader(), "the leader still has a majority, so it keeps its job");
+        assertEquals(term, leader.node.currentTerm());
+        sim.healAndCheckConvergence(500);
+    }
+
+    @Test
+    void inStep_eachEntryIsSentToEachFollowerOnce() {
+        RaftSimulation sim = new RaftSimulation(3, 7, FAST);
+        sim.faults = new RaftSimulation.Faults(0, 0, 4, 4); // slow links: many entries in flight at once
+        sim.run(80);
+        assertNotNull(sim.leader());
+        sim.run(20);
+        sim.entriesSent = 0;
+        for (int i = 0; i < 100; i++) {
+            sim.proposeToLeader();
+            sim.step();
+        }
+        sim.run(40);
+        assertEquals(100, sim.acknowledgedCount());
+        assertTrue(sim.entriesSent <= 2 * 100 + 4,
+                "entries sent to 2 followers for 100 commands: " + sim.entriesSent);
+    }
+
+    @Test
+    void chaos_onRealDiskStorage(@TempDir Path dir) {
+        chaos(3, 12, 800, FAST, Weather.NORMAL, 6000, seed -> dir.resolve("run-" + seed));
     }
 
     @Test
@@ -133,10 +197,20 @@ class RaftSimulationTest {
      * every step; recovery and durability at the end.
      */
     private static void chaos(int size, int runs, int steps, RaftNode.Settings settings, Weather w, long seedBase) {
+        chaos(size, runs, steps, settings, w, seedBase, null);
+    }
+
+    /**
+     * @param fileRoots if not null, each run's nodes use real files under fileRoots(seed)
+     */
+    private static void chaos(int size, int runs, int steps, RaftNode.Settings settings, Weather w, long seedBase,
+                              LongFunction<Path> fileRoots) {
         int totalAcknowledged = 0;
         for (int run = 0; run < runs; run++) {
             long seed = seedBase + run;
-            RaftSimulation sim = new RaftSimulation(size, seed, settings);
+            // Half the runs use state machines that survive crashes (as the catalog will)
+            RaftSimulation sim = new RaftSimulation(size, seed, settings,
+                    fileRoots == null ? null : fileRoots.apply(seed), seed % 2 == 0);
             sim.faults = RaftSimulation.Faults.HOSTILE;
             Random events = new Random(seed * 31);
             try {
@@ -173,12 +247,18 @@ class RaftSimulationTest {
                     if (events.nextDouble() < w.heal()) {
                         sim.heal();
                     }
+                    if (events.nextDouble() < w.crashMidWrite()) {
+                        List<String> up = sim.nodes.values().stream().filter(n -> n.up).map(n -> n.id).toList();
+                        if (!up.isEmpty()) sim.crashDuringAWrite(up.get(events.nextInt(up.size())), 1 + events.nextInt(4));
+                    }
                     sim.step();
                 }
                 sim.healAndCheckConvergence(5000);
                 totalAcknowledged += sim.acknowledgedCount();
             } catch (AssertionError | RuntimeException e) {
                 throw new AssertionError("seed " + seed + " (" + size + " nodes): " + e.getMessage(), e);
+            } finally {
+                sim.close();
             }
         }
         // Storms are about safety, so they only need some progress; normal weather needs plenty

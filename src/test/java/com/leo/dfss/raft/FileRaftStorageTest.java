@@ -86,6 +86,35 @@ class FileRaftStorageTest {
     }
 
     @Test
+    void aCrashBetweenSavingASnapshotAndRewritingTheLog_isRecoveredCorrectly() throws Exception {
+        // A snapshot that replaced a conflicting log: the old log's tail belongs to another history
+        FileRaftStorage s = new FileRaftStorage(dir);
+        s.append(List.of(e(1, 1, "a"), e(1, 2, "b"), e(1, 3, "c"), e(1, 4, "d"), e(1, 5, "e")));
+        s.close();
+        byte[] oldLog = Files.readAllBytes(dir.resolve("log"));
+        FileRaftStorage r = new FileRaftStorage(dir);
+        r.saveSnapshot(3, 2, "other-history-at-3".getBytes(StandardCharsets.UTF_8), false);
+        r.close();
+        Files.write(dir.resolve("log"), oldLog); // as if the power failed before the log rewrite
+        FileRaftStorage reopened = new FileRaftStorage(dir);
+        assertEquals(3, reopened.snapshotIndex());
+        assertEquals(List.of(), commands(reopened), "entries 4 and 5 came from the replaced history");
+        reopened.close();
+
+        // A snapshot from compaction keeps the matching entries after it, even if the log rewrite was lost
+        Path other = dir.resolve("compaction");
+        FileRaftStorage c = new FileRaftStorage(other);
+        c.append(List.of(e(1, 1, "a"), e(1, 2, "b"), e(1, 3, "c"), e(1, 4, "d"), e(1, 5, "e")));
+        c.close();
+        byte[] beforeCompaction = Files.readAllBytes(other.resolve("log"));
+        FileRaftStorage c2 = new FileRaftStorage(other);
+        c2.saveSnapshot(3, 1, "state-at-3".getBytes(StandardCharsets.UTF_8), true);
+        c2.close();
+        Files.write(other.resolve("log"), beforeCompaction);
+        assertEquals(List.of("4:1:d", "5:1:e"), commands(new FileRaftStorage(other)));
+    }
+
+    @Test
     void aRaftNode_onDisk_remembersItsVoteAndLogAcrossARestart() {
         // A one-node group commits on its own; after a "crash", a new node object on the same
         // directory must have the same term, vote and committed entries
