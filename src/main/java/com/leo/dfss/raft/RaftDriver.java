@@ -77,22 +77,29 @@ public final class RaftDriver implements AutoCloseable {
     /**
      * Proposes a command and waits until it is applied here.
      *
+     * @return the command's log index
      * @throws NotLeaderException if this member isn't the leader
      * @throws TimeoutException   if it wasn't applied in time (its fate is unknown: it may still apply)
      * @throws ExecutionException if it will never apply, or its outcome can't be known
      */
-    public void proposeAndWait(byte[] command, long timeoutMs)
+    public long proposeAndWait(byte[] command, long timeoutMs)
             throws NotLeaderException, TimeoutException, ExecutionException, InterruptedException {
-        CompletableFuture<CompletableFuture<Boolean>> submitted = new CompletableFuture<>();
-        submit(() -> submitted.complete(node.propose(command)));
-        CompletableFuture<Boolean> outcome = submitted.get(timeoutMs, TimeUnit.MILLISECONDS);
-        if (outcome == null) {
+        record Proposed(CompletableFuture<Boolean> outcome, long index) {
+        }
+        CompletableFuture<Proposed> submitted = new CompletableFuture<>();
+        submit(() -> {
+            CompletableFuture<Boolean> outcome = node.propose(command);
+            submitted.complete(new Proposed(outcome, node.lastLogIndex()));
+        });
+        Proposed p = submitted.get(timeoutMs, TimeUnit.MILLISECONDS);
+        if (p.outcome() == null) {
             throw new NotLeaderException(leaderId);
         }
-        Boolean applied = outcome.get(timeoutMs, TimeUnit.MILLISECONDS);
+        Boolean applied = p.outcome().get(timeoutMs, TimeUnit.MILLISECONDS);
         if (!applied) {
             throw new ExecutionException(new IllegalStateException("another leader's entry took its place; not applied"));
         }
+        return p.index();
     }
 
     /** @return true if this member is the leader and its state machine is fully up to date */

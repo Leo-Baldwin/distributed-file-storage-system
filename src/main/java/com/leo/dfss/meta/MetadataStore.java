@@ -25,6 +25,11 @@ import java.util.Optional;
  * which chunk: nodes report that themselves on (re)registration, so it is rebuilt in memory and
  * can never go stale on disk.
  *
+ * It is also the state machine the coordinators' replicated log drives ({@link #apply}): each
+ * applied command and the log position it came from are written in one transaction, so a crash
+ * can neither lose an applied change nor apply one twice. {@link #snapshot} and {@link #restore}
+ * copy or replace the whole database for log compaction and for catching up a coordinator.
+ *
  * Thread-safety: one JDBC connection, every method synchronised.
  */
 public final class MetadataStore implements AutoCloseable {
@@ -34,10 +39,38 @@ public final class MetadataStore implements AutoCloseable {
                              long capacityBytes, long freeBytes, long lastSeenEpochMs) {
     }
 
-    private final Connection db;
+    private Connection db;
+    private final Path dbFile;
+    private long appliedIndex;
 
-    private MetadataStore(Connection db) {
+    private MetadataStore(Connection db, Path dbFile) throws SQLException {
         this.db = db;
+        this.dbFile = dbFile;
+        this.appliedIndex = readAppliedIndex();
+    }
+
+    @FunctionalInterface
+    private interface SqlWork<T> {
+        T run() throws SQLException;
+    }
+
+    /** Runs {@code work} as one transaction: all of it is kept, or none. */
+    private <T> T transaction(String operation, SqlWork<T> work) {
+        try {
+            db.setAutoCommit(false);
+            try {
+                T result = work.run();
+                db.commit();
+                return result;
+            } catch (SQLException | RuntimeException e) {
+                db.rollback();
+                throw e;
+            } finally {
+                db.setAutoCommit(true);
+            }
+        } catch (SQLException e) {
+            throw new MetadataException(operation, e);
+        }
     }
 
     /** Opens (creating if needed) the metadata database at {@code dbFile}. */
@@ -47,17 +80,21 @@ public final class MetadataStore implements AutoCloseable {
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            Connection db = DriverManager.getConnection("jdbc:sqlite:" + dbFile.toAbsolutePath());
-            try (Statement st = db.createStatement()) {
-                createSchema(st);
-            } catch (SQLException | RuntimeException e) {
-                db.close(); // don't leak the connection if setup fails
-                throw e;
-            }
-            return new MetadataStore(db);
+            return new MetadataStore(connect(dbFile), dbFile.toAbsolutePath());
         } catch (Exception e) {
             throw new IllegalStateException("Cannot open metadata database " + dbFile, e);
         }
+    }
+
+    private static Connection connect(Path dbFile) throws SQLException {
+        Connection db = DriverManager.getConnection("jdbc:sqlite:" + dbFile.toAbsolutePath());
+        try (Statement st = db.createStatement()) {
+            createSchema(st);
+        } catch (SQLException | RuntimeException e) {
+            db.close(); // don't leak the connection if setup fails
+            throw e;
+        }
+        return db;
     }
 
     private static void addColumnIfMissing(Statement st, String table, String column, String type) throws SQLException {
@@ -111,6 +148,8 @@ public final class MetadataStore implements AutoCloseable {
                 )""");
         st.execute("CREATE INDEX IF NOT EXISTS file_shards_by_hash ON file_shards(hash)");
         st.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        // How far through the replicated log this catalog is (one row)
+        st.execute("CREATE TABLE IF NOT EXISTS raft_state (id INTEGER PRIMARY KEY CHECK (id = 1), applied_index INTEGER NOT NULL)");
         st.execute("""
                 CREATE TABLE IF NOT EXISTS file_chunks (
                     file_id     TEXT NOT NULL REFERENCES files(file_id) ON DELETE CASCADE,
@@ -125,6 +164,14 @@ public final class MetadataStore implements AutoCloseable {
     // ---------------------------------------------------------------- nodes
 
     public synchronized void upsertNode(StoredNode n) {
+        try {
+            upsertNodeTx(n);
+        } catch (SQLException e) {
+            throw new MetadataException("upsertNode", e);
+        }
+    }
+
+    private void upsertNodeTx(StoredNode n) throws SQLException {
         try (PreparedStatement ps = db.prepareStatement("""
                 INSERT INTO nodes (node_id, host, port, failure_domain, capacity_bytes, free_bytes, last_seen_ms)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -139,8 +186,19 @@ public final class MetadataStore implements AutoCloseable {
             ps.setLong(6, n.freeBytes());
             ps.setLong(7, n.lastSeenEpochMs());
             ps.executeUpdate();
-        } catch (SQLException e) {
-            throw new MetadataException("upsertNode", e);
+        }
+    }
+
+    /** Moves nodes' last-seen times forward (never back); unknown nodes are ignored. */
+    private void nodesSeenTx(Map<String, Long> lastSeen) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE nodes SET last_seen_ms = MAX(last_seen_ms, ?) WHERE node_id = ?")) {
+            for (Map.Entry<String, Long> e : lastSeen.entrySet()) {
+                ps.setLong(1, e.getValue());
+                ps.setString(2, e.getKey());
+                ps.addBatch();
+            }
+            ps.executeBatch();
         }
     }
 
@@ -163,6 +221,15 @@ public final class MetadataStore implements AutoCloseable {
 
     /** Records a new file in the UPLOADING state. */
     public synchronized void insertFile(FileMetadata f) {
+        try {
+            insertFileTx(f);
+        } catch (SQLException e) {
+            throw new MetadataException("insertFile", e);
+        }
+    }
+
+    /** @return false if a file with that ID already exists */
+    private boolean insertFileTx(FileMetadata f) throws SQLException {
         try (PreparedStatement ps = db.prepareStatement(
                 "INSERT INTO files (file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, "
                         + "parity_shards, encrypted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")) {
@@ -176,13 +243,27 @@ public final class MetadataStore implements AutoCloseable {
             ps.setInt(8, f.dataShards());
             ps.setInt(9, f.parityShards());
             ps.setInt(10, f.encrypted() ? 1 : 0);
-            ps.executeUpdate();
-        } catch (SQLException e) {
-            throw new MetadataException("insertFile", e);
+            try {
+                ps.executeUpdate();
+                return true;
+            } catch (SQLException e) {
+                if (getFileTx(f.fileId()).isPresent()) {
+                    return false; // duplicate ID: leave the existing file alone
+                }
+                throw e;
+            }
         }
     }
 
     public synchronized Optional<FileMetadata> getFile(String fileId) {
+        try {
+            return getFileTx(fileId);
+        } catch (SQLException e) {
+            throw new MetadataException("getFile", e);
+        }
+    }
+
+    private Optional<FileMetadata> getFileTx(String fileId) throws SQLException {
         try (PreparedStatement ps = db.prepareStatement(
                 "SELECT file_id, name, size_bytes, chunk_size, status, created_ms, copies, data_shards, parity_shards, "
                         + "encrypted FROM files WHERE file_id = ?")) {
@@ -195,8 +276,6 @@ public final class MetadataStore implements AutoCloseable {
                         FileMetadata.Status.valueOf(rs.getString(5)), rs.getLong(6), rs.getInt(7),
                         rs.getInt(8), rs.getInt(9), rs.getInt(10) != 0));
             }
-        } catch (SQLException e) {
-            throw new MetadataException("getFile", e);
         }
     }
 
@@ -223,57 +302,48 @@ public final class MetadataStore implements AutoCloseable {
      */
     public synchronized boolean commitFile(String fileId, List<String> chunkHashes, List<List<String>> shardHashes,
                                            String manifestMac, long committedEpochMs) {
-        try {
-            db.setAutoCommit(false);
-            try {
-                try (PreparedStatement ps = db.prepareStatement(
-                        "UPDATE files SET status = 'COMPLETE', committed_ms = ?, manifest_mac = ? "
-                                + "WHERE file_id = ? AND status = 'UPLOADING'")) {
-                    ps.setLong(1, committedEpochMs);
-                    ps.setString(2, manifestMac);
-                    ps.setString(3, fileId);
-                    if (ps.executeUpdate() != 1) {
-                        db.rollback();
-                        return false;
-                    }
-                }
-                try (PreparedStatement ps = db.prepareStatement(
-                        "INSERT INTO file_chunks (file_id, chunk_index, hash) VALUES (?, ?, ?)")) {
-                    for (int i = 0; i < chunkHashes.size(); i++) {
+        return transaction("commitFile", () -> commitFileTx(fileId, chunkHashes, shardHashes, manifestMac, committedEpochMs));
+    }
+
+    private boolean commitFileTx(String fileId, List<String> chunkHashes, List<List<String>> shardHashes,
+                                 String manifestMac, long committedEpochMs) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement(
+                "UPDATE files SET status = 'COMPLETE', committed_ms = ?, manifest_mac = ? "
+                        + "WHERE file_id = ? AND status = 'UPLOADING'")) {
+            ps.setLong(1, committedEpochMs);
+            ps.setString(2, manifestMac);
+            ps.setString(3, fileId);
+            if (ps.executeUpdate() != 1) {
+                return false; // nothing written
+            }
+        }
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT INTO file_chunks (file_id, chunk_index, hash) VALUES (?, ?, ?)")) {
+            for (int i = 0; i < chunkHashes.size(); i++) {
+                ps.setString(1, fileId);
+                ps.setInt(2, i);
+                ps.setString(3, chunkHashes.get(i));
+                ps.addBatch();
+            }
+            ps.executeBatch();
+        }
+        if (shardHashes != null) {
+            try (PreparedStatement ps = db.prepareStatement(
+                    "INSERT INTO file_shards (file_id, chunk_index, shard_index, hash) VALUES (?, ?, ?, ?)")) {
+                for (int c = 0; c < shardHashes.size(); c++) {
+                    List<String> shards = shardHashes.get(c);
+                    for (int sh = 0; sh < shards.size(); sh++) {
                         ps.setString(1, fileId);
-                        ps.setInt(2, i);
-                        ps.setString(3, chunkHashes.get(i));
+                        ps.setInt(2, c);
+                        ps.setInt(3, sh);
+                        ps.setString(4, shards.get(sh));
                         ps.addBatch();
                     }
-                    ps.executeBatch();
                 }
-                if (shardHashes != null) {
-                    try (PreparedStatement ps = db.prepareStatement(
-                            "INSERT INTO file_shards (file_id, chunk_index, shard_index, hash) VALUES (?, ?, ?, ?)")) {
-                        for (int c = 0; c < shardHashes.size(); c++) {
-                            List<String> shards = shardHashes.get(c);
-                            for (int s = 0; s < shards.size(); s++) {
-                                ps.setString(1, fileId);
-                                ps.setInt(2, c);
-                                ps.setInt(3, s);
-                                ps.setString(4, shards.get(s));
-                                ps.addBatch();
-                            }
-                        }
-                        ps.executeBatch();
-                    }
-                }
-                db.commit();
-                return true;
-            } catch (SQLException e) {
-                db.rollback();
-                throw e;
-            } finally {
-                db.setAutoCommit(true);
+                ps.executeBatch();
             }
-        } catch (SQLException e) {
-            throw new MetadataException("commitFile", e);
         }
+        return true;
     }
 
     /** @return the committed file's chunk hashes in order (empty if none) */
@@ -395,13 +465,19 @@ public final class MetadataStore implements AutoCloseable {
     }
 
     public synchronized void putSetting(String key, String value) {
+        try {
+            putSettingTx(key, value);
+        } catch (SQLException e) {
+            throw new MetadataException("putSetting", e);
+        }
+    }
+
+    private void putSettingTx(String key, String value) throws SQLException {
         try (PreparedStatement ps = db.prepareStatement(
                 "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")) {
             ps.setString(1, key);
             ps.setString(2, value);
             ps.executeUpdate();
-        } catch (SQLException e) {
-            throw new MetadataException("putSetting", e);
         }
     }
 
@@ -466,69 +542,68 @@ public final class MetadataStore implements AutoCloseable {
      * @throws IllegalArgumentException if an entry is malformed (nothing is imported)
      */
     public synchronized int importCatalog(List<CatalogSnapshot.FileEntry> files, long importedEpochMs) {
+        validateCatalog(files);
+        return transaction("importCatalog", () -> importCatalogTx(files, importedEpochMs));
+    }
+
+    /**
+     * @throws IllegalArgumentException if any entry is malformed (check before proposing an import,
+     *                                  so the whole backup is accepted or rejected as one)
+     */
+    public static void validateCatalog(List<CatalogSnapshot.FileEntry> files) {
         for (CatalogSnapshot.FileEntry f : files) {
             validate(f);
         }
+    }
+
+    private int importCatalogTx(List<CatalogSnapshot.FileEntry> files, long importedEpochMs) throws SQLException {
         int imported = 0;
-        try {
-            db.setAutoCommit(false);
-            try {
-                for (CatalogSnapshot.FileEntry f : files) {
-                    try (PreparedStatement ps = db.prepareStatement("""
-                            INSERT OR IGNORE INTO files (file_id, name, size_bytes, chunk_size, status, created_ms,
-                                committed_ms, copies, data_shards, parity_shards, encrypted, manifest_mac)
-                            VALUES (?, ?, ?, ?, 'COMPLETE', ?, ?, ?, ?, ?, ?, ?)""")) {
-                        ps.setString(1, f.fileId());
-                        ps.setString(2, f.name());
-                        ps.setLong(3, f.sizeBytes());
-                        ps.setInt(4, f.chunkSizeBytes());
-                        ps.setLong(5, f.createdEpochMs());
-                        ps.setLong(6, importedEpochMs);
-                        ps.setInt(7, f.copies());
-                        ps.setInt(8, f.dataShards());
-                        ps.setInt(9, f.parityShards());
-                        ps.setInt(10, f.encrypted() ? 1 : 0);
-                        ps.setString(11, f.manifestMac());
-                        if (ps.executeUpdate() == 0) {
-                            continue; // already known
-                        }
-                    }
-                    try (PreparedStatement ps = db.prepareStatement(
-                            "INSERT INTO file_chunks (file_id, chunk_index, hash) VALUES (?, ?, ?)")) {
-                        for (int i = 0; i < f.chunkHashes().size(); i++) {
-                            ps.setString(1, f.fileId());
-                            ps.setInt(2, i);
-                            ps.setString(3, f.chunkHashes().get(i));
-                            ps.addBatch();
-                        }
-                        ps.executeBatch();
-                    }
-                    try (PreparedStatement ps = db.prepareStatement(
-                            "INSERT INTO file_shards (file_id, chunk_index, shard_index, hash) VALUES (?, ?, ?, ?)")) {
-                        for (int c = 0; c < f.shardHashes().size(); c++) {
-                            for (int s = 0; s < f.shardHashes().get(c).size(); s++) {
-                                ps.setString(1, f.fileId());
-                                ps.setInt(2, c);
-                                ps.setInt(3, s);
-                                ps.setString(4, f.shardHashes().get(c).get(s));
-                                ps.addBatch();
-                            }
-                        }
-                        ps.executeBatch();
-                    }
-                    imported++;
+        for (CatalogSnapshot.FileEntry f : files) {
+            try (PreparedStatement ps = db.prepareStatement("""
+                    INSERT OR IGNORE INTO files (file_id, name, size_bytes, chunk_size, status, created_ms,
+                        committed_ms, copies, data_shards, parity_shards, encrypted, manifest_mac)
+                    VALUES (?, ?, ?, ?, 'COMPLETE', ?, ?, ?, ?, ?, ?, ?)""")) {
+                ps.setString(1, f.fileId());
+                ps.setString(2, f.name());
+                ps.setLong(3, f.sizeBytes());
+                ps.setInt(4, f.chunkSizeBytes());
+                ps.setLong(5, f.createdEpochMs());
+                ps.setLong(6, importedEpochMs);
+                ps.setInt(7, f.copies());
+                ps.setInt(8, f.dataShards());
+                ps.setInt(9, f.parityShards());
+                ps.setInt(10, f.encrypted() ? 1 : 0);
+                ps.setString(11, f.manifestMac());
+                if (ps.executeUpdate() == 0) {
+                    continue; // already known
                 }
-                db.commit();
-                return imported;
-            } catch (SQLException | RuntimeException e) {
-                db.rollback(); // any failure: nothing from this backup is kept
-                throw e;
-            } finally {
-                db.setAutoCommit(true);
             }
-        } catch (SQLException e) {
-            throw new MetadataException("importCatalog", e);
+            try (PreparedStatement ps = db.prepareStatement(
+                    "INSERT INTO file_chunks (file_id, chunk_index, hash) VALUES (?, ?, ?)")) {
+                for (int i = 0; i < f.chunkHashes().size(); i++) {
+                    ps.setString(1, f.fileId());
+                    ps.setInt(2, i);
+                    ps.setString(3, f.chunkHashes().get(i));
+                    ps.addBatch();
+                }
+                ps.executeBatch();
+            }
+            try (PreparedStatement ps = db.prepareStatement(
+                    "INSERT INTO file_shards (file_id, chunk_index, shard_index, hash) VALUES (?, ?, ?, ?)")) {
+                for (int c = 0; c < f.shardHashes().size(); c++) {
+                    for (int sh = 0; sh < f.shardHashes().get(c).size(); sh++) {
+                        ps.setString(1, f.fileId());
+                        ps.setInt(2, c);
+                        ps.setInt(3, sh);
+                        ps.setString(4, f.shardHashes().get(c).get(sh));
+                        ps.addBatch();
+                    }
+                }
+                ps.executeBatch();
+            }
+            imported++;
         }
+        return imported;
     }
 
     /** Rejects malformed entries before anything is written: a backup is untrusted input. */
@@ -551,6 +626,146 @@ public final class MetadataStore implements AutoCloseable {
             }
         } else if (!f.shardHashes().isEmpty()) {
             throw new IllegalArgumentException("catalog entry " + f.fileId() + " has unexpected shards");
+        }
+    }
+
+    // ---------------------------------------------------------------- replicated log state machine
+
+    /** @return the last replicated-log index applied to this catalog (0 if none) */
+    public synchronized long appliedIndex() {
+        return appliedIndex;
+    }
+
+    private long readAppliedIndex() throws SQLException {
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("SELECT applied_index FROM raft_state WHERE id = 1")) {
+            return rs.next() ? rs.getLong(1) : 0;
+        }
+    }
+
+    private void setAppliedIndexTx(long index) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT INTO raft_state (id, applied_index) VALUES (1, ?) "
+                        + "ON CONFLICT(id) DO UPDATE SET applied_index = excluded.applied_index")) {
+            ps.setLong(1, index);
+            ps.executeUpdate();
+        }
+    }
+
+    /**
+     * Applies one command from the replicated log, together with recording {@code index}, in one
+     * transaction. Deterministic: a command that is invalid here is invalid on every coordinator,
+     * and changes nothing anywhere.
+     *
+     * @return the command's result: for InsertFile / CommitFile, whether it took effect; for
+     * ImportCatalog, the number of files added, or the IllegalArgumentException that rejected it
+     * @throws MetadataException if the database itself fails (the caller must stop applying)
+     */
+    public synchronized Object apply(long index, CatalogCommand command) {
+        if (index <= appliedIndex) {
+            throw new IllegalStateException("log entry " + index + " is already applied (at " + appliedIndex + ")");
+        }
+        Object result;
+        if (command instanceof CatalogCommand.ImportCatalog ic && !isValidCatalog(ic.files())) {
+            result = new IllegalArgumentException("catalog backup has malformed entries; nothing imported");
+            transaction("apply", () -> {
+                setAppliedIndexTx(index);
+                return null;
+            });
+        } else {
+            result = transaction("apply", () -> {
+                Object r = switch (command) {
+                    case CatalogCommand.InsertFile i -> insertFileTx(i.file());
+                    case CatalogCommand.CommitFile c ->
+                            commitFileTx(c.fileId(), c.chunkHashes(), c.shardHashes(), c.manifestMac(), c.committedEpochMs());
+                    case CatalogCommand.UpsertNode u -> {
+                        upsertNodeTx(u.node());
+                        yield null;
+                    }
+                    case CatalogCommand.NodesSeen n -> {
+                        nodesSeenTx(n.lastSeenEpochMs());
+                        yield null;
+                    }
+                    case CatalogCommand.PutSetting p -> {
+                        putSettingTx(p.key(), p.value());
+                        yield null;
+                    }
+                    case CatalogCommand.ImportCatalog ic -> importCatalogTx(ic.files(), ic.importedEpochMs());
+                };
+                setAppliedIndexTx(index);
+                return r;
+            });
+        }
+        appliedIndex = index;
+        return result;
+    }
+
+    private static boolean isValidCatalog(List<CatalogSnapshot.FileEntry> files) {
+        try {
+            validateCatalog(files);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /** @return a complete copy of the database, including how far through the log it is */
+    public synchronized byte[] snapshot() {
+        Path tmp = dbFile.resolveSibling(dbFile.getFileName() + ".snapshot-" + System.nanoTime());
+        try {
+            try (Statement st = db.createStatement()) {
+                st.execute("VACUUM INTO '" + tmp.toString().replace("'", "''") + "'");
+            }
+            return Files.readAllBytes(tmp);
+        } catch (SQLException | java.io.IOException e) {
+            throw new IllegalStateException("Cannot snapshot the catalog", e);
+        } finally {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (java.io.IOException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Replaces the whole database with a snapshot from {@link #snapshot()} (e.g. from the leader).
+     * The old write-ahead log is removed first: left behind, SQLite would replay its pages into
+     * the new file.
+     */
+    public synchronized void restore(byte[] snapshot) {
+        byte[] magic = "SQLite format 3\0".getBytes(java.nio.charset.StandardCharsets.ISO_8859_1);
+        if (snapshot.length < magic.length
+                || !java.util.Arrays.equals(java.util.Arrays.copyOf(snapshot, magic.length), magic)) {
+            throw new IllegalArgumentException("not a catalog snapshot");
+        }
+        Path tmp = dbFile.resolveSibling(dbFile.getFileName() + ".restore-" + System.nanoTime());
+        try {
+            try (java.nio.channels.FileChannel ch = java.nio.channels.FileChannel.open(tmp,
+                    java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+                java.nio.ByteBuffer b = java.nio.ByteBuffer.wrap(snapshot);
+                while (b.hasRemaining()) ch.write(b);
+                ch.force(true);
+            }
+            db.close();
+            Files.deleteIfExists(dbFile.resolveSibling(dbFile.getFileName() + "-wal"));
+            Files.deleteIfExists(dbFile.resolveSibling(dbFile.getFileName() + "-shm"));
+            Files.move(tmp, dbFile, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            try (java.nio.channels.FileChannel dir = java.nio.channels.FileChannel.open(dbFile.getParent(),
+                    java.nio.file.StandardOpenOption.READ)) {
+                dir.force(true);
+            } catch (java.io.IOException ignored) {
+                // not supported on every platform
+            }
+            db = connect(dbFile);
+            appliedIndex = readAppliedIndex();
+        } catch (SQLException | java.io.IOException e) {
+            throw new IllegalStateException("Cannot restore the catalog from a snapshot", e);
+        } finally {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (java.io.IOException ignored) {
+            }
         }
     }
 
