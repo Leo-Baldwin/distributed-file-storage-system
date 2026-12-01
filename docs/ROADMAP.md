@@ -23,7 +23,7 @@ The dissertation version is preserved at the tag [`v1.0-dissertation`](https://g
 | 2 | Chunks named by hash, persistent metadata, placement | ✅ Done |
 | 3 | Replication engine and erasure coding | ✅ Done |
 | 4 | Encryption and access control | ✅ Done |
-| 5 | Decentralised coordinator (recovery, then Raft) | 🔨 Manual recovery done (with Phase 4); Raft next |
+| 5 | Decentralised coordinator (recovery, then Raft) | ✅ Manual recovery (with Phase 4); automatic failover on a from-scratch Raft |
 | 6 | Backup workflow | Planned |
 | 7 | Deployment and joining new hosts | Planned |
 | 8 | Dashboard and demo | Planned |
@@ -68,10 +68,11 @@ This builds on the dissertation's replication: writes go to several copies, hear
 
 ## Phase 5: Decentralised: no single host is critical
 - **Step 1, manual recovery:** `dfs recover` on any surviving host starts a new coordinator. It loads the latest encrypted metadata copy, then rebuilds chunk locations from the nodes' inventories.
-- **Step 2, automatic failover:**
-  - The coordinator runs on 3 or 5 hosts, with its metadata replicated by **Raft** (leader election plus a replicated log).
+- **Step 2, automatic failover (done):**
+  - The coordinator runs on 3 or 5 hosts, with its metadata replicated by **Raft** (leader election plus a replicated log), written from scratch in `raft/` and tested in a deterministic chaos simulator.
   - Clients and nodes follow whichever host is currently the leader.
-  - Losing any minority of hosts, including the leader, needs no manual action.
+  - Losing any minority of hosts, including the leader, needs no manual action. A real-process drill kills the leader during an upload (`scripts/failover-drill.sh`).
+  - Not yet: online membership changes (adding or removing coordinators without a restart).
 
 ## Phase 6: The backup workflow
 - **Snapshots:** a backup of a folder is a snapshot made of a timestamp, the source host, and the folder's paths, each mapped to a manifest (size, mode, modified time, ordered chunk hashes).

@@ -357,6 +357,14 @@ Copies are never placed twice in the same failure domain, which defaults to the 
 
 For nodes on other machines, add `--coordinator <host>:9000`. If clients should reach a node at a different address than the one it uses to connect to the Coordinator, add `--advertise-host`.
 
+**Several coordinators (automatic failover).** Run a coordinator on three (or five) machines. Each keeps a full copy of the catalog, kept identical by Raft (a from-scratch implementation in `raft/`). One is elected leader, and if it fails another takes over within about a second, without manual action. A majority must be up, so with three coordinators one can fail at any time:
+```bash
+# on each of host-a, host-b, host-c (with its own --advertise)
+java -jar target/dfs.jar coordinator --cluster-token-file cluster.token \
+  --coordinators host-a:9000,host-b:9000,host-c:9000 --advertise host-a:9000
+```
+Give nodes and clients the whole list, and they follow whichever coordinator leads: `--coordinator host-a:9000,host-b:9000,host-c:9000`. If a coordinator's disk is lost, start its replacement with an empty `--data-dir` and `--rejoin`. It is refilled from the others, and it holds back its vote until it has caught up, so it can't help elect a leader that is missing confirmed changes. `scripts/failover-drill.sh` runs three coordinators and three nodes locally and kills the leader with `kill -9` in the middle of an upload.
+
 **3. Upload a file** (prints the file ID):
 ```bash
 java -jar target/dfs.jar put path/to/file.txt
@@ -441,7 +449,10 @@ Every setting can be passed as a flag or as an environment variable. A flag wins
 | Restore the catalog from the cluster | `coordinator --recover-catalog` | | off |
 | Node listen port | `node --port` | `DFS_PORT` | `9100` |
 | Node data directory | `node --data-dir` | `DFS_DATA_DIR` | `node-data` |
-| Coordinator address | `--coordinator` (node, put, get) | `DFS_COORDINATOR` | `localhost:9000` |
+| Coordinator address(es), comma-separated | `--coordinator` (node, put, get, status) | `DFS_COORDINATOR` | `localhost:9000` |
+| Every coordinator in the group | `coordinator --coordinators` | `DFS_COORDINATORS` | (one coordinator) |
+| This coordinator's address in that list | `coordinator --advertise` | `DFS_ADVERTISE` | |
+| Replacing a coordinator whose data was lost | `coordinator --rejoin` | | off |
 | Address clients use to reach a node | `node --advertise-host` | `DFS_ADVERTISE_HOST` | the address the node connects from |
 | Failure domain | `node --failure-domain` | `DFS_FAILURE_DOMAIN` | the machine's host name |
 | Storage quota | `node --quota-gb` | `DFS_QUOTA_GB` | `0` (the whole disk) |
@@ -473,7 +484,8 @@ Fixed limits:
 
 ### Current Limitations
 
-- **Single Coordinator** — Its catalog is backed up into the cluster and can be restored on any machine (`--recover-catalog`), but that's a manual step, and uploads and downloads stop until it's done. Automatic failover comes in Phase 5. Files committed after the last backup (60 s by default) aren't in it.
+- **Coordinator membership is fixed** — The coordinators are listed when they start. To add or remove one, restart them all with the new list; there are no online membership changes yet. A majority must be up. If every coordinator is lost, the catalog can still be restored from its backup in the cluster (`--recover-catalog`), minus files committed after the last backup (60 s by default).
+- **A cut-off leader may answer briefly** — A leader cut off from the others steps down within about a second (check quorum). Until then it can answer lookups from its own, possibly slightly stale, catalog. It can't commit anything.
 - **Connections aren't encrypted** — Every message is authenticated, and file data is encrypted before it's sent, but chunk hashes, sizes and control messages are visible on the network. Use WireGuard or Tailscale (Phase 7).
 - **Planning scales with the number of chunks** — Each repair cycle re-examines every chunk and stripe. That's fine for a home cluster, but it will need an incremental index at around a million chunks.
 - **Clients are trusted** — The Coordinator doesn't check that an erasure-coded stripe really encodes its chunk. Any client holding the cluster token can commit, so a buggy client could commit a stripe that can't be decoded. Downloads would still never return wrong data (every decoded chunk is verified), but rebuilds of that stripe would keep failing.
