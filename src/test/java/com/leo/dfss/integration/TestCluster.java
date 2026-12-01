@@ -2,6 +2,7 @@ package com.leo.dfss.integration;
 
 import com.leo.dfss.config.ClientConfig;
 import com.leo.dfss.config.CoordinatorConfig;
+import com.leo.dfss.config.HostPort;
 import com.leo.dfss.config.NodeConfig;
 import com.leo.dfss.coordinator.CoordinatorServer;
 import com.leo.dfss.node.NodeServer;
@@ -13,7 +14,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
 /**
- * Starts a Coordinator and N storage nodes in-process on free ports, for integration tests.
+ * Starts a Coordinator (or several, kept in step by the replicated log) and N storage nodes
+ * in-process on free ports, for integration tests.
  * Each node gets its own data directory and failure domain, and heartbeats quickly so restarts
  * are noticed fast.
  */
@@ -28,9 +30,13 @@ final class TestCluster implements AutoCloseable {
     // Every test cluster is authenticated, so the whole suite exercises the handshake
     final com.leo.dfss.crypto.ClusterToken token = com.leo.dfss.crypto.ClusterToken.generate();
     Path tokenFile;
+    /** The coordinator (with several: the leader when the cluster started; see {@link #leader()}). */
     CoordinatorServer coordinator;
     final List<NodeServer> nodes = new ArrayList<>();
     private int coordinatorPort;
+    // Replicated mode: every coordinator (null while stopped) and their addresses
+    final List<CoordinatorServer> coordinators = new ArrayList<>();
+    List<HostPort> coordinatorAddresses = List.of();
 
     private TestCluster(Path baseDir, long lostAfterMs) {
         this.baseDir = baseDir;
@@ -57,6 +63,88 @@ final class TestCluster implements AutoCloseable {
         return cluster;
     }
 
+    /** Starts {@code coordinatorCount} coordinators kept in step by the replicated log, and N nodes. */
+    static TestCluster startReplicated(Path baseDir, int coordinatorCount, int nodeCount) throws Exception {
+        TestCluster cluster = new TestCluster(baseDir, FAST_LOST_AFTER_MS);
+        cluster.tokenFile = baseDir.resolve("cluster-token");
+        cluster.token.save(cluster.tokenFile);
+        List<HostPort> addresses = new ArrayList<>();
+        for (int i = 0; i < coordinatorCount; i++) {
+            // Members must know each other's addresses up front: reserve verified free ports
+            try (var probe = com.leo.dfss.transport.VerifiedListener.open(0)) {
+                addresses.add(new HostPort("127.0.0.1", probe.socket().getLocalPort()));
+            }
+        }
+        cluster.coordinatorAddresses = List.copyOf(addresses);
+        cluster.coordinatorPort = addresses.get(0).port();
+        for (int i = 0; i < coordinatorCount; i++) {
+            cluster.coordinators.add(cluster.startMember(i));
+        }
+        cluster.coordinator = cluster.leader();
+        for (int i = 1; i <= nodeCount; i++) {
+            cluster.addNode("test-domain-" + i);
+        }
+        cluster.awaitActiveNodes(nodeCount);
+        return cluster;
+    }
+
+    private CoordinatorServer startMember(int i) throws Exception {
+        return startMember(i, false);
+    }
+
+    private CoordinatorServer startMember(int i, boolean rejoin) throws Exception {
+        HostPort me = coordinatorAddresses.get(i);
+        CoordinatorConfig config = new CoordinatorConfig(me.port(), baseDir.resolve("coordinator-" + (i + 1)),
+                CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500, token)
+                .withCluster(me, coordinatorAddresses).withRejoin(rejoin);
+        CoordinatorServer c = new CoordinatorServer(config);
+        startDaemon("IT-Coordinator-" + (i + 1), c::start);
+        c.awaitReady(5, TimeUnit.SECONDS);
+        return c;
+    }
+
+    /** @return the current leader, waiting for an election if needed */
+    CoordinatorServer leader() throws InterruptedException {
+        if (coordinators.isEmpty()) return coordinator;
+        CoordinatorServer[] found = new CoordinatorServer[1];
+        awaitTrue(() -> {
+            for (CoordinatorServer c : coordinators) {
+                if (c != null && c.isLeader()) {
+                    found[0] = c;
+                    return true;
+                }
+            }
+            return false;
+        }, () -> "no coordinator became leader");
+        coordinator = found[0];
+        return found[0];
+    }
+
+    /** Stops coordinator {@code i} (as if its machine went down). */
+    void stopMember(int i) {
+        CoordinatorServer c = coordinators.set(i, null);
+        if (c != null) c.shutdown();
+    }
+
+    /** Starts coordinator {@code i} again with its data directory as it was. */
+    void restartMember(int i) throws Exception {
+        coordinators.set(i, startMember(i));
+    }
+
+    /** Coordinator {@code i}'s machine is lost: its data directory is destroyed before it starts again. */
+    void replaceMemberAfterLosingItsData(int i) throws Exception {
+        stopMember(i);
+        Path dir = baseDir.resolve("coordinator-" + (i + 1));
+        try (var files = java.nio.file.Files.walk(dir)) {
+            files.sorted(java.util.Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+        }
+        coordinators.set(i, startMember(i, true)); // as the operator would: --rejoin
+    }
+
+    int indexOf(CoordinatorServer c) {
+        return coordinators.indexOf(c);
+    }
+
     /** Starts one more node in the given failure domain. */
     NodeServer addNode(String failureDomain) throws Exception {
         return addNode(failureDomain, 0);
@@ -67,6 +155,7 @@ final class TestCluster implements AutoCloseable {
         Path dataDir = baseDir.resolve("node-" + (nodes.size() + 1));
         NodeConfig config = new NodeConfig(0, dataDir, null, "localhost", coordinatorPort, failureDomain,
                 FAST_HEARTBEAT_MS, 0 /* tests trigger scrubs explicitly */, Long.MAX_VALUE, quotaBytes, token);
+        if (!coordinatorAddresses.isEmpty()) config = config.withCoordinators(coordinatorAddresses);
         NodeServer node = startNode(config, nodes.size() + 1);
         nodes.add(node);
         return node;
@@ -129,12 +218,18 @@ final class TestCluster implements AutoCloseable {
 
     /** Client config pointing at this cluster's Coordinator, with small chunks for fast tests. */
     ClientConfig client() {
-        return ClientConfig.local(coordinatorPort).withClusterToken(token);
+        ClientConfig c = ClientConfig.local(coordinatorPort).withClusterToken(token);
+        return coordinatorAddresses.isEmpty() ? c : c.withCoordinators(coordinatorAddresses);
     }
 
     void awaitActiveNodes(int expected) throws InterruptedException {
-        awaitTrue(() -> coordinator.countActiveNodes() >= expected,
-                () -> "Only " + coordinator.countActiveNodes() + " of " + expected + " nodes registered in time");
+        awaitTrue(() -> {
+            try {
+                return leader().countActiveNodes() >= expected;
+            } catch (InterruptedException e) {
+                return false;
+            }
+        }, () -> "Only " + coordinator.countActiveNodes() + " of " + expected + " nodes registered in time");
     }
 
     static void awaitTrue(BooleanSupplier condition, java.util.function.Supplier<String> message)
@@ -159,6 +254,11 @@ final class TestCluster implements AutoCloseable {
         for (NodeServer node : nodes) {
             try { node.shutdown(); } catch (Exception ignored) {}
         }
-        try { coordinator.shutdown(); } catch (Exception ignored) {}
+        if (coordinators.isEmpty()) {
+            try { coordinator.shutdown(); } catch (Exception ignored) {}
+        }
+        for (CoordinatorServer c : coordinators) {
+            if (c != null) try { c.shutdown(); } catch (Exception ignored) {}
+        }
     }
 }

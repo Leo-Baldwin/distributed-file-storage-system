@@ -144,6 +144,54 @@ class RaftSimulationTest {
     }
 
     @Test
+    void aMemberThatLostItsDisk_neverHelpsElectALeaderMissingConfirmedChanges() {
+        RaftSimulation sim = new RaftSimulation(3, 9, FAST);
+        sim.run(60);
+        sim.proposeToLeader();
+        sim.run(20); // C (below) has some history, so its log isn't empty
+        String a = sim.leader().id;
+        List<String> others = sim.ids.stream().filter(i -> !i.equals(a)).toList();
+        String b = others.get(0), c = others.get(1);
+
+        // C misses a batch of changes that A and B (a majority) confirm
+        sim.partition(Set.of(c));
+        for (int i = 0; i < 5; i++) {
+            sim.proposeToLeader();
+            sim.run(3);
+        }
+        sim.run(20);
+        int confirmed = sim.acknowledgedCount();
+        assertTrue(confirmed >= 5);
+
+        // B loses its disk and comes back empty; A goes down; B and C can talk
+        sim.wipe(b);
+        sim.crash(a);
+        sim.heal();
+        sim.run(400);
+        assertNull(sim.leader(), "C lacks confirmed changes and B can't vouch for anything: no leader");
+
+        // A returns with the changes: the cluster recovers, and nothing confirmed is lost
+        sim.restart(a);
+        sim.healAndCheckConvergence(2000);
+        assertFalse(sim.nodes.get(b).disk.catchingUp(), "B caught up and votes normally again");
+    }
+
+    @Test
+    void aMemberThatLostItsDisk_isRefilledByTheLeader() {
+        RaftSimulation sim = new RaftSimulation(3, 10, FAST);
+        sim.run(60);
+        for (int i = 0; i < 20; i++) {
+            sim.proposeToLeader();
+            sim.run(2);
+        }
+        sim.run(20);
+        String follower = sim.ids.stream().filter(i -> !i.equals(sim.leader().id)).findFirst().orElseThrow();
+        sim.wipe(follower);
+        sim.healAndCheckConvergence(2000);
+        assertEquals(sim.leader().sm.byIndex, sim.nodes.get(follower).sm.byIndex);
+    }
+
+    @Test
     void inStep_eachEntryIsSentToEachFollowerOnce() {
         RaftSimulation sim = new RaftSimulation(3, 7, FAST);
         sim.faults = new RaftSimulation.Faults(0, 0, 4, 4); // slow links: many entries in flight at once

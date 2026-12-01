@@ -51,6 +51,12 @@ public final class ChunkLocations {
     }
 
     /** Forgets everything {@code nodeId} held, before it re-sends its full inventory. */
+    /** Forgets everything (a coordinator taking over as leader relearns it from the nodes). */
+    public synchronized void clear() {
+        nodesByHash.clear();
+        hashesByNode.clear();
+    }
+
     public synchronized void clearNode(String nodeId) {
         Set<String> held = hashesByNode.remove(nodeId);
         if (held == null) {

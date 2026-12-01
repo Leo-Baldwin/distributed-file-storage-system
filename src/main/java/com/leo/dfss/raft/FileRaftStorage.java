@@ -41,6 +41,7 @@ public final class FileRaftStorage implements RaftStorage {
     private final Path stateFile;
     private final Path logFile;
     private final Path snapshotFile;
+    private final Path catchingUpFile;
     private final boolean forceWrites;
 
     private long currentTerm;
@@ -70,6 +71,7 @@ public final class FileRaftStorage implements RaftStorage {
         this.stateFile = dir.resolve("state");
         this.logFile = dir.resolve("log");
         this.snapshotFile = dir.resolve("snapshot");
+        this.catchingUpFile = dir.resolve("catching-up");
         try {
             Files.createDirectories(dir);
             loadState();
@@ -157,6 +159,28 @@ public final class FileRaftStorage implements RaftStorage {
         rewriteLog(kept, index);
         entries.clear();
         entries.addAll(kept);
+    }
+
+    @Override
+    public synchronized boolean catchingUp() {
+        return Files.exists(catchingUpFile);
+    }
+
+    @Override
+    public synchronized void setCatchingUp(boolean c) {
+        if (c) {
+            replaceAtomically(catchingUpFile, new byte[0]);
+        } else {
+            try {
+                Files.deleteIfExists(catchingUpFile);
+                if (forceWrites) try (FileChannel d = FileChannel.open(dir, StandardOpenOption.READ)) {
+                    d.force(true);
+                } catch (IOException | UnsupportedOperationException ignored) {
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException("Raft storage write failed: " + catchingUpFile, e);
+            }
+        }
     }
 
     /** Closes the log file. */

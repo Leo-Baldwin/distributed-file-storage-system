@@ -72,18 +72,21 @@ public class CoordinatorServer {
     private final CatalogStateMachine catalog;
     private final FileRaftStorage raftStorage;
     private final RaftDriver raft;
+    private final String raftId;
+    private final PeerLinks peerLinks; // null when this coordinator works alone
     private volatile long lastNodesSeenProposalMs;
+    private boolean ledBefore;
     private final ChunkLocations locations = new ChunkLocations();
 
     // For every chunk of a committed file: how many copies it must have (the repair loop's checklist)
     private final Map<String, Integer> requiredCopies = new ConcurrentHashMap<>();
-    private final RepairPlanner repairPlanner;
+    private volatile RepairPlanner repairPlanner; // replaced whenever this coordinator becomes leader
 
     // Every stripe of every committed erasure-coded file, and the set of all their shard hashes
     private final List<MetadataStore.Stripe> stripes = new CopyOnWriteArrayList<>();
     private final java.util.Set<String> shardHashes = ConcurrentHashMap.newKeySet();
 
-    private final CatalogBackup catalogBackup;
+    private volatile CatalogBackup catalogBackup; // replaced whenever this coordinator becomes leader
 
     // Node registry: nodeId -> NodeInfo (restored from the store at startup, all DOWN until they register)
     private final Map<String, NodeInfo> nodes = new ConcurrentHashMap<>();
@@ -120,10 +123,7 @@ public class CoordinatorServer {
     public CoordinatorServer(CoordinatorConfig config) {
         this.config = config;
         this.store = MetadataStore.open(config.metadataFile());
-        for (MetadataStore.StoredNode n : store.loadNodes()) {
-            nodes.put(n.nodeId(), NodeInfo.restored(n.nodeId(), n.host(), n.port(), n.capacityBytes(),
-                    n.failureDomain(), n.freeBytes(), n.lastSeenEpochMs()));
-        }
+        restoreNodesFromCatalog();
         requiredCopies.putAll(store.loadRequiredCopies());
         // One bulk add: CopyOnWriteArrayList copies itself on every add, so adding stripes one at
         // a time would be quadratic in the number of stripes
@@ -152,9 +152,38 @@ public class CoordinatorServer {
             }
         });
         this.raftStorage = new FileRaftStorage(config.dataDir().resolve("raft"));
-        this.raft = new RaftDriver("self", List.of("self"), raftStorage, catalog, RAFT_SETTINGS, RAFT_TICK_MS,
-                message -> { }, this::onLeadershipChanged);
-        raft.start(); // a lone coordinator leads at once
+        if (config.rejoin() && config.replicated()) {
+            boolean empty = raftStorage.currentTerm() == 0 && raftStorage.entries().isEmpty()
+                    && raftStorage.snapshotIndex() == 0;
+            if (empty) {
+                raftStorage.setCatchingUp(true); // cleared once the leader has caught us up
+                System.out.println("Rejoining after data loss: not voting until caught up by the leader");
+            } else if (!raftStorage.catchingUp()) {
+                System.out.println("--rejoin ignored: this coordinator still has its replicated log");
+            }
+        }
+        if (config.replicated()) {
+            // Members are known by their addresses, so "the leader is X" is directly usable
+            this.raftId = config.advertise().toString();
+            this.peerLinks = new PeerLinks(config.members().stream().filter(m -> !m.equals(config.advertise())).toList(),
+                    config.clusterToken());
+            this.raft = new RaftDriver(raftId, config.members().stream().map(Object::toString).toList(), raftStorage,
+                    catalog, RAFT_SETTINGS, RAFT_TICK_MS, peerLinks, this::onLeadershipChanged);
+        } else {
+            this.raftId = "self";
+            this.peerLinks = null;
+            this.raft = new RaftDriver(raftId, List.of(raftId), raftStorage, catalog, RAFT_SETTINGS, RAFT_TICK_MS,
+                    message -> { }, this::onLeadershipChanged);
+        }
+        raft.start(); // a lone coordinator leads at once; several elect one within a second or so
+    }
+
+    /** Every node the catalog knows, as DOWN until it registers with this coordinator. */
+    private void restoreNodesFromCatalog() {
+        for (MetadataStore.StoredNode n : store.loadNodes()) {
+            nodes.put(n.nodeId(), NodeInfo.restored(n.nodeId(), n.host(), n.port(), n.capacityBytes(),
+                    n.failureDomain(), n.freeBytes(), n.lastSeenEpochMs()));
+        }
     }
 
     public static void main(String[] args) {
@@ -260,6 +289,7 @@ public class CoordinatorServer {
 
     /** Stops the replicated log first (it writes to the catalog), then closes storage. */
     private void closeCatalog() {
+        if (peerLinks != null) peerLinks.close();
         raft.close();
         raftStorage.close();
         store.close();
@@ -311,8 +341,49 @@ public class CoordinatorServer {
         return raft.isLeaderReady();
     }
 
+    /** Every remembered node back to DOWN-until-it-registers, and no known chunk locations. */
+    private synchronized void resetLiveView() {
+        nodes.clear();
+        locations.clear();
+        restoreNodesFromCatalog();
+    }
+
+    /**
+     * @return where clients and nodes should go instead: the leader's address, or null if no
+     * leader is known (or this coordinator is still catching up as the new leader)
+     */
+    public String leaderHint() {
+        String id = raft.leaderId();
+        return id == null || id.equals(raftId) ? null : id;
+    }
+
+    /** A Raft message arrived from another coordinator. */
+    void receiveRaft(byte[] body) {
+        raft.receive(com.leo.dfss.raft.RaftCodec.decode(body));
+    }
+
+    /**
+     * Leadership changed (on the Raft thread). A new leader's catalog is complete, but it has no
+     * live view of the nodes: it starts from the catalog, exactly as after a restart. Every
+     * remembered node counts as DOWN until it registers here and re-sends its inventory, and the
+     * repair planner's start-up safety rules apply (no repairs without a complete view, no
+     * deletions for a cooldown).
+     */
     private void onLeadershipChanged(boolean leader) {
-        System.out.println(leader ? "This coordinator is now the leader" : "This coordinator is no longer the leader");
+        // Either way, the live view of nodes and copies is dropped: kept, it would go stale while
+        // another coordinator leads, and acting on stale copies could remove the wrong ones
+        resetLiveView();
+        if (!leader) {
+            System.out.println("This coordinator is no longer the leader");
+            return;
+        }
+        catalogBackup = new CatalogBackup(this, store, config.clusterToken(), config.recoverCatalog() && !ledBefore,
+                config.catalogIntervalMs(), 3 * config.sweepIntervalMs(), 60 * config.sweepIntervalMs());
+        repairPlanner = new RepairPlanner(this, config.lostAfterMs(), config.taskTtlMs());
+        rebuildCatalogViews();
+        lastNodesSeenProposalMs = 0;
+        ledBefore = true;
+        System.out.println("This coordinator is now the leader" + (config.replicated() ? " (" + raftId + ")" : ""));
     }
 
     /** Keeps in-memory views in step with the catalog as each change is applied (Raft thread). */
@@ -367,6 +438,7 @@ public class CoordinatorServer {
      */
     private void startNodeSweeper() {
         sweeper.scheduleAtFixedRate(() -> {
+            if (!isLeader()) return; // only the leader tracks nodes
             long now = System.currentTimeMillis();
 
             for (NodeInfo node : nodes.values()) {
@@ -413,7 +485,7 @@ public class CoordinatorServer {
     private void startRepairLoop() {
         repairLoop.scheduleWithFixedDelay(() -> {
             try {
-                repairPlanner.runCycle(System.currentTimeMillis());
+                if (isLeader()) repairPlanner.runCycle(System.currentTimeMillis());
             } catch (RuntimeException e) {
                 System.out.println("Repair cycle failed: " + e); // keep the loop alive
             }
@@ -424,7 +496,7 @@ public class CoordinatorServer {
     private void startCatalogBackups() {
         repairLoop.scheduleWithFixedDelay(() -> {
             try {
-                catalogBackup.tick(); // merge reported backups; back up when due and changed
+                if (isLeader()) catalogBackup.tick(); // merge reported backups; back up when due and changed
             } catch (RuntimeException e) {
                 System.out.println("Catalog task failed: " + e);
             }

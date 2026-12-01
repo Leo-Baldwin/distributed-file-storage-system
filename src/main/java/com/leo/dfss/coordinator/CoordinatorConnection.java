@@ -68,6 +68,24 @@ public class CoordinatorConnection extends Thread {
                     continue;
                 }
 
+                if ("RAFT".equals(header.getType())) {
+                    // From another coordinator; one-way (its replies come on our link to it)
+                    try {
+                        coordinator.receiveRaft(received.getBody() == null ? new byte[0] : received.getBody());
+                    } catch (IllegalArgumentException e) {
+                        System.out.println("[" + connectionId + "] Ignoring a malformed Raft message: " + e.getMessage());
+                    }
+                    continue;
+                }
+                if ("LEADER_CHECK".equals(header.getType())) {
+                    writer.send(coordinator.isLeader() ? new Message("LEADER_OK", "") : notLeader(), null);
+                    continue;
+                }
+                if (LEADER_ONLY.contains(header.getType()) && !coordinator.isLeader()) {
+                    writer.send(notLeader(), null);
+                    continue;
+                }
+
                 try {
                     switch (header.getType()) {
                         case "FILES_INIT_REQUEST" -> handleFilesInit(header, writer);
@@ -84,6 +102,8 @@ public class CoordinatorConnection extends Thread {
                         }
                         default -> writer.send(new Message("ERROR", "Unknown message type: " + header.getType()), null);
                     }
+                } catch (CoordinatorServer.NotLeaderException e) {
+                    writer.send(notLeader(), null); // leadership moved while handling this request
                 } catch (JsonSyntaxException | IllegalArgumentException e) {
                     writer.send(new Message("ERROR", "Invalid " + header.getType() + ": " + e.getMessage()), null);
                 }
@@ -101,6 +121,17 @@ public class CoordinatorConnection extends Thread {
             } catch (IOException ignored) {
             }
         }
+    }
+
+    /** Requests only the leader may serve: everything a client or node asks of the coordinator. */
+    private static final java.util.Set<String> LEADER_ONLY = java.util.Set.of("FILES_INIT_REQUEST", "FILES_COMMIT",
+            "FILES_GET_REQUEST", "NODE_REGISTER", "NODE_HEARTBEAT", "NODE_CHUNKS_ADDED", "NODE_CHUNKS_REMOVED",
+            "STATUS_REQUEST");
+
+    /** "Not the leader": the reply's data is the leader's address, or empty if unknown. */
+    private Message notLeader() {
+        String hint = coordinator.leaderHint();
+        return new Message("NOT_LEADER", hint == null ? "" : hint);
     }
 
     /** Parses the JSON payload of a message, rejecting a missing payload. */

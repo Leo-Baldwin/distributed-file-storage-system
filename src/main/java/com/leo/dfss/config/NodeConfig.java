@@ -2,6 +2,7 @@ package com.leo.dfss.config;
 
 import java.net.InetAddress;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -32,7 +33,31 @@ public record NodeConfig(int port,
                          long scrubIntervalMs,
                          long scrubBytesPerSecond,
                          long quotaBytes,
-                         com.leo.dfss.crypto.ClusterToken clusterToken) {
+                         com.leo.dfss.crypto.ClusterToken clusterToken,
+                         List<HostPort> moreCoordinators) {
+
+    /** With a single coordinator. */
+    public NodeConfig(int port, Path dataDir, String advertiseHost, String coordinatorHost, int coordinatorPort,
+                      String failureDomain, long heartbeatIntervalMs, long scrubIntervalMs, long scrubBytesPerSecond,
+                      long quotaBytes, com.leo.dfss.crypto.ClusterToken clusterToken) {
+        this(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, failureDomain, heartbeatIntervalMs,
+                scrubIntervalMs, scrubBytesPerSecond, quotaBytes, clusterToken, List.of());
+    }
+
+    /** @return every coordinator to try, the configured one first */
+    public List<HostPort> coordinators() {
+        List<HostPort> all = new java.util.ArrayList<>();
+        all.add(new HostPort(coordinatorHost, coordinatorPort));
+        all.addAll(moreCoordinators);
+        return all;
+    }
+
+    /** Returns a copy that tries these coordinators (the first is tried first). */
+    public NodeConfig withCoordinators(List<HostPort> coordinators) {
+        return new NodeConfig(port, dataDir, advertiseHost, coordinators.get(0).host(), coordinators.get(0).port(),
+                failureDomain, heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes, clusterToken,
+                List.copyOf(coordinators.subList(1, coordinators.size())));
+    }
 
     /** Without authentication. */
     public NodeConfig(int port, Path dataDir, String advertiseHost, String coordinatorHost, int coordinatorPort,
@@ -44,7 +69,7 @@ public record NodeConfig(int port,
 
     public NodeConfig withClusterToken(com.leo.dfss.crypto.ClusterToken token) {
         return new NodeConfig(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, failureDomain,
-                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes, token);
+                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes, token, moreCoordinators);
     }
 
     public static final int DEFAULT_PORT = 9100;
@@ -54,6 +79,7 @@ public record NodeConfig(int port,
 
     public NodeConfig {
         if (port < 0 || port > 65_535) throw new IllegalArgumentException("port out of range: " + port);
+        moreCoordinators = moreCoordinators == null ? List.of() : List.copyOf(moreCoordinators);
         if (coordinatorPort <= 0 || coordinatorPort > 65_535) {
             throw new IllegalArgumentException("coordinatorPort out of range: " + coordinatorPort);
         }
@@ -76,7 +102,7 @@ public record NodeConfig(int port,
     /** Returns a copy with a different failure domain. */
     public NodeConfig withFailureDomain(String domain) {
         return new NodeConfig(port, dataDir, advertiseHost, coordinatorHost, coordinatorPort, domain,
-                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes, clusterToken);
+                heartbeatIntervalMs, scrubIntervalMs, scrubBytesPerSecond, quotaBytes, clusterToken, moreCoordinators);
     }
 
     private static String localHostName() {

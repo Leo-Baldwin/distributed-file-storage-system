@@ -8,7 +8,8 @@ import com.leo.dfss.transport.TcpMessageReader;
 import com.leo.dfss.transport.TcpMessageWriter;
 
 import java.io.IOException;
-import java.net.InetSocketAddress;
+import com.leo.dfss.config.HostPort;
+import java.util.List;
 import java.net.Socket;
 
 /**
@@ -25,26 +26,30 @@ final class CoordinatorClient implements AutoCloseable {
     private final TcpMessageWriter writer;
     private ReceivedMessage lastResponse;
 
-    private CoordinatorClient(Socket socket) throws IOException {
-        this.socket = socket;
-        this.reader = new TcpMessageReader(socket.getInputStream());
-        this.writer = new TcpMessageWriter(socket.getOutputStream());
+    /** How long to keep looking for a leader when there are several coordinators (e.g. mid-election). */
+    private static final long FIND_LEADER_MS = 15_000;
+
+    /**
+     * Connects to the coordinator that is currently the leader, and authenticates. With a single
+     * coordinator this is one attempt; with several it keeps trying while an election finishes.
+     */
+    static CoordinatorClient connect(ClientConfig config) throws IOException {
+        List<HostPort> candidates = config.coordinators();
+        try {
+            LeaderLocator.Connection c = LeaderLocator.connect(candidates, config.clusterToken(),
+                    candidates.size() > 1 ? FIND_LEADER_MS : 0, READ_TIMEOUT_MS);
+            return new CoordinatorClient(c.socket(), c.reader(), c.writer());
+        } catch (IOException e) {
+            throw new IOException(candidates.size() == 1
+                    ? "Cannot reach Coordinator at " + candidates.get(0) + " (" + e.getMessage() + ")"
+                    : e.getMessage(), e);
+        }
     }
 
-    /** Connects and authenticates (WELCOME / AUTH / AUTH_OK). */
-    static CoordinatorClient connect(ClientConfig config) throws IOException {
-        Socket socket = new Socket();
-        try {
-            socket.connect(new InetSocketAddress(config.coordinatorHost(), config.coordinatorPort()), CONNECT_TIMEOUT_MS);
-            socket.setSoTimeout(READ_TIMEOUT_MS);
-            CoordinatorClient client = new CoordinatorClient(socket);
-            com.leo.dfss.transport.Handshake.client(socket, client.reader, client.writer, config.clusterToken());
-            return client;
-        } catch (IOException e) {
-            socket.close();
-            throw new IOException("Cannot reach Coordinator at " + config.coordinatorHost() + ":"
-                    + config.coordinatorPort() + " (" + e.getMessage() + ")", e);
-        }
+    private CoordinatorClient(Socket socket, TcpMessageReader reader, TcpMessageWriter writer) {
+        this.socket = socket;
+        this.reader = reader;
+        this.writer = writer;
     }
 
     /**
@@ -61,11 +66,21 @@ final class CoordinatorClient implements AutoCloseable {
             throw new IOException("Coordinator closed the connection");
         }
         Message header = resp.getHeader();
+        if ("NOT_LEADER".equals(header.getType())) {
+            throw new NotLeaderException(header.getData());
+        }
         if (!expectedType.equals(header.getType())) {
             throw new IOException("Coordinator error: " + header.getData());
         }
         lastResponse = resp;
         return gson.fromJson(header.getData(), responseClass);
+    }
+
+    /** The coordinator stopped being the leader during this session; reconnect and retry. */
+    static final class NotLeaderException extends IOException {
+        NotLeaderException(String hint) {
+            super("The coordinator is no longer the leader" + (hint == null || hint.isBlank() ? "" : " (leader: " + hint + ")"));
+        }
     }
 
     /** @return the binary body of the last successful response (may be null) */

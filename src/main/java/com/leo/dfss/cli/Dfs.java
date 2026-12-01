@@ -63,22 +63,12 @@ public final class Dfs {
         return message;
     }
 
-    /** "host:port" parsing shared by the commands that talk to a Coordinator. */
-    static final class CoordinatorAddress {
-        final String host;
-        final int port;
-
-        CoordinatorAddress(String value) {
-            int colon = value.lastIndexOf(':');
-            if (colon <= 0 || colon == value.length() - 1) {
-                throw new CommandLine.TypeConversionException("expected HOST:PORT but was '" + value + "'");
-            }
-            this.host = value.substring(0, colon);
-            try {
-                this.port = Integer.parseInt(value.substring(colon + 1));
-            } catch (NumberFormatException e) {
-                throw new CommandLine.TypeConversionException("invalid port in '" + value + "'");
-            }
+    /** "host:port[,host:port...]" parsing for the commands that talk to coordinators. */
+    static java.util.List<com.leo.dfss.config.HostPort> coordinatorList(String value) {
+        try {
+            return com.leo.dfss.config.HostPort.parseList(value);
+        } catch (IllegalArgumentException e) {
+            throw new CommandLine.TypeConversionException(e.getMessage());
         }
     }
 
@@ -118,6 +108,22 @@ public final class Dfs {
                 defaultValue = "${env:DFS_CATALOG_INTERVAL_SECONDS:-60}")
         long catalogIntervalSeconds;
 
+        @Option(names = "--coordinators", paramLabel = "HOST:PORT,...",
+                description = "Run as one of several coordinators kept in step: every coordinator's address, "
+                        + "including this one's (env DFS_COORDINATORS). Use 3 or 5; a majority must be up.",
+                defaultValue = "${env:DFS_COORDINATORS}")
+        String coordinators;
+
+        @Option(names = "--advertise", paramLabel = "HOST:PORT",
+                description = "This coordinator's address as listed in --coordinators (env DFS_ADVERTISE).",
+                defaultValue = "${env:DFS_ADVERTISE}")
+        String advertise;
+
+        @Option(names = "--rejoin",
+                description = "This coordinator replaces one whose data was lost (start it with an empty --data-dir): "
+                        + "it won't vote until the leader has caught it up.")
+        boolean rejoin;
+
         @Option(names = "--lost-after-minutes",
                 description = "How long a node may be down before its copies are recreated elsewhere "
                         + "(env DFS_LOST_AFTER_MINUTES, default ${DEFAULT-VALUE}).",
@@ -126,13 +132,28 @@ public final class Dfs {
 
         @Override
         public Integer call() throws Exception {
-            new CoordinatorServer(new CoordinatorConfig(port, dataDir, replicationFactor,
+            CoordinatorConfig config = new CoordinatorConfig(port, dataDir, replicationFactor,
                     CoordinatorConfig.DEFAULT_HEARTBEAT_TIMEOUT_MS,
                     CoordinatorConfig.DEFAULT_SWEEP_INTERVAL_MS,
                     lostAfterMinutes * 60_000,
                     CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS,
                     CoordinatorConfig.DEFAULT_TASK_TTL_MS,
-                    serverToken(clusterTokenFile, insecure), catalogIntervalSeconds * 1000, recoverCatalog)).start();
+                    serverToken(clusterTokenFile, insecure), catalogIntervalSeconds * 1000, recoverCatalog);
+            if (coordinators != null && !coordinators.isBlank()) {
+                if (advertise == null || advertise.isBlank()) {
+                    throw new CommandLine.ParameterException(new CommandLine(this),
+                            "--advertise is required with --coordinators");
+                }
+                try {
+                    config = config.withCluster(com.leo.dfss.config.HostPort.parse(advertise), coordinatorList(coordinators))
+                            .withRejoin(rejoin);
+                } catch (IllegalArgumentException e) {
+                    throw new CommandLine.ParameterException(new CommandLine(this), e.getMessage());
+                }
+            } else if (rejoin) {
+                throw new CommandLine.ParameterException(new CommandLine(this), "--rejoin needs --coordinators");
+            }
+            new CoordinatorServer(config).start();
             return 0;
         }
     }
@@ -150,7 +171,7 @@ public final class Dfs {
         Path dataDir;
 
         @Option(names = "--coordinator", paramLabel = "HOST:PORT",
-                description = "Coordinator address (env DFS_COORDINATOR, default ${DEFAULT-VALUE}).",
+                description = "Coordinator address, or several separated by commas (env DFS_COORDINATOR, default ${DEFAULT-VALUE}).",
                 defaultValue = "${env:DFS_COORDINATOR:-localhost:9000}")
         String coordinator;
 
@@ -187,11 +208,11 @@ public final class Dfs {
 
         @Override
         public Integer call() throws Exception {
-            CoordinatorAddress c = new CoordinatorAddress(coordinator);
-            new NodeServer(new NodeConfig(port, dataDir, advertiseHost, c.host, c.port, failureDomain,
+            var c = coordinatorList(coordinator);
+            new NodeServer(new NodeConfig(port, dataDir, advertiseHost, c.get(0).host(), c.get(0).port(), failureDomain,
                     NodeConfig.DEFAULT_HEARTBEAT_INTERVAL_MS, (long) (scrubIntervalHours * 3_600_000),
                     NodeConfig.DEFAULT_SCRUB_BYTES_PER_SECOND, (long) (quotaGb * 1_000_000_000L),
-                    serverToken(clusterTokenFile, insecure))).start();
+                    serverToken(clusterTokenFile, insecure)).withCoordinators(c)).start();
             return 0;
         }
     }
@@ -314,7 +335,7 @@ public final class Dfs {
         Path clusterTokenFile;
 
         @Option(names = "--coordinator", paramLabel = "HOST:PORT",
-                description = "Coordinator address (env DFS_COORDINATOR, default ${DEFAULT-VALUE}).",
+                description = "Coordinator address, or several separated by commas (env DFS_COORDINATOR, default ${DEFAULT-VALUE}).",
                 defaultValue = "${env:DFS_COORDINATOR:-localhost:9000}")
         String coordinator;
 
@@ -338,9 +359,10 @@ public final class Dfs {
 
         /** Client settings without keys (for commands that never touch file contents). */
         ClientConfig toConfig() throws java.io.IOException {
-            CoordinatorAddress c = new CoordinatorAddress(coordinator);
-            return new ClientConfig(c.host, c.port, Math.multiplyExact(chunkSizeKib, 1024), null,
-                    clusterTokenFile == null ? null : com.leo.dfss.crypto.ClusterToken.load(clusterTokenFile));
+            var c = coordinatorList(coordinator);
+            return new ClientConfig(c.get(0).host(), c.get(0).port(), Math.multiplyExact(chunkSizeKib, 1024), null,
+                    clusterTokenFile == null ? null : com.leo.dfss.crypto.ClusterToken.load(clusterTokenFile))
+                    .withCoordinators(c);
         }
 
         /** Client settings with the data keys unlocked, unless --no-encryption. */

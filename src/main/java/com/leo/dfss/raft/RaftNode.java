@@ -104,6 +104,7 @@ public final class RaftNode {
     private final List<LogEntry> log = new ArrayList<>(); // entries after the snapshot
     private long snapshotIndex;
     private long snapshotTerm;
+    private boolean catchingUp; // see RaftStorage#catchingUp
 
     // Volatile
     private long now; // ticks since start
@@ -146,6 +147,12 @@ public final class RaftNode {
         snapshotIndex = storage.snapshotIndex();
         snapshotTerm = storage.snapshotTerm();
         log.addAll(storage.entries());
+
+        // Set by the owner for a member that lost its disk and rejoins an existing group (it can't
+        // tell that apart from a brand-new member by itself, and a brand-new group must be able to
+        // elect its first leader): until a leader has given it everything committed so far, it can't
+        // tell whether a candidate is missing confirmed changes, so it only votes for empty logs.
+        catchingUp = storage.catchingUp();
 
         // The state machine may already hold some applied entries (it persists them itself), or
         // may need the snapshot to catch up
@@ -363,7 +370,8 @@ public final class RaftNode {
     }
 
     private void onVoteRequest(VoteRequest r) {
-        boolean logOk = candidateLogIsUpToDate(r.lastLogIndex(), r.lastLogTerm());
+        boolean logOk = candidateLogIsUpToDate(r.lastLogIndex(), r.lastLogTerm())
+                && (!catchingUp || r.lastLogIndex() == 0);
         if (r.preVote()) {
             // Changes nothing here: just "you could win, as far as I'm concerned"
             boolean grant = r.term() > currentTerm && logOk && !inLease();
@@ -458,6 +466,10 @@ public final class RaftNode {
         if (newCommit > commitIndex) { // never backwards: a stale or small batch can't undo commits
             commitIndex = newCommit;
             applyCommitted();
+        }
+        if (catchingUp && commitIndex >= r.leaderCommit()) {
+            catchingUp = false; // we now hold everything the leader had committed
+            storage.setCatchingUp(false);
         }
         outbox.add(new AppendResponse(currentTerm, id, r.from(), true, lastNew, 0));
     }
@@ -631,6 +643,17 @@ public final class RaftNode {
             if (ps.next <= lastLogIndex()) {
                 replicate(r.from(), false);
             }
+            return;
+        }
+        if (r.rejectedPrev() >= ps.match && r.matchIndex() < ps.match) {
+            // A reply to a current request saying its log is now shorter than what it confirmed
+            // before: it lost its data. Start again from what it actually has.
+            ps.match = r.matchIndex();
+            ps.next = r.matchIndex() + 1;
+            ps.probing = true;
+            ps.probeOutstanding = false;
+            ps.waitingSince = now;
+            replicate(r.from(), false);
             return;
         }
         if (r.rejectedPrev() <= ps.match || (ps.probing && r.rejectedPrev() != ps.next - 1)) {

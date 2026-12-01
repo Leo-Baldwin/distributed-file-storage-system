@@ -28,7 +28,52 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
                                 long heartbeatTimeoutMs, long sweepIntervalMs,
                                 long lostAfterMs, long repairIntervalMs, long taskTtlMs,
                                 com.leo.dfss.crypto.ClusterToken clusterToken,
-                                long catalogIntervalMs, boolean recoverCatalog) {
+                                long catalogIntervalMs, boolean recoverCatalog,
+                                HostPort advertise, java.util.List<HostPort> members, boolean rejoin) {
+
+    public CoordinatorConfig(int port, Path dataDir, int replicationFactor, long heartbeatTimeoutMs,
+                             long sweepIntervalMs, long lostAfterMs, long repairIntervalMs, long taskTtlMs,
+                             com.leo.dfss.crypto.ClusterToken clusterToken, long catalogIntervalMs,
+                             boolean recoverCatalog, HostPort advertise, java.util.List<HostPort> members) {
+        this(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs, lostAfterMs, repairIntervalMs,
+                taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog, advertise, members, false);
+    }
+
+    /**
+     * Returns a copy for a coordinator replacing one whose data was lost: with empty storage it
+     * holds back its vote until the leader has caught it up (a brand-new coordinator can't tell
+     * the two situations apart by itself).
+     */
+    public CoordinatorConfig withRejoin(boolean rejoin) {
+        return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
+                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog,
+                advertise, members, rejoin);
+    }
+
+    public CoordinatorConfig(int port, Path dataDir, int replicationFactor, long heartbeatTimeoutMs,
+                             long sweepIntervalMs, long lostAfterMs, long repairIntervalMs, long taskTtlMs,
+                             com.leo.dfss.crypto.ClusterToken clusterToken, long catalogIntervalMs,
+                             boolean recoverCatalog) {
+        this(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs, lostAfterMs, repairIntervalMs,
+                taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog, null, java.util.List.of());
+    }
+
+    /**
+     * Returns a copy that is one of several coordinators kept in step by the replicated log.
+     *
+     * @param advertise this coordinator's address, as the others (and clients) reach it
+     * @param members   every coordinator's address, including this one
+     */
+    public CoordinatorConfig withCluster(HostPort advertise, java.util.List<HostPort> members) {
+        return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
+                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog,
+                advertise, members, rejoin);
+    }
+
+    /** @return true if this coordinator is one of several (else it works alone) */
+    public boolean replicated() {
+        return members.size() > 1;
+    }
 
     public static final long DEFAULT_CATALOG_INTERVAL_MS = 60_000;
 
@@ -41,7 +86,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
 
     public CoordinatorConfig withCatalog(long intervalMs, boolean recover) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
-                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, intervalMs, recover);
+                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, intervalMs, recover, advertise, members, rejoin);
     }
 
     /** Without authentication. */
@@ -53,7 +98,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
 
     public CoordinatorConfig withClusterToken(com.leo.dfss.crypto.ClusterToken token) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
-                lostAfterMs, repairIntervalMs, taskTtlMs, token, catalogIntervalMs, recoverCatalog);
+                lostAfterMs, repairIntervalMs, taskTtlMs, token, catalogIntervalMs, recoverCatalog, advertise, members, rejoin);
     }
 
     public static final int DEFAULT_PORT = 9000;
@@ -72,6 +117,16 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
         if (heartbeatTimeoutMs <= 0 || sweepIntervalMs <= 0 || lostAfterMs < 0 || repairIntervalMs <= 0
                 || taskTtlMs <= 0 || catalogIntervalMs <= 0) {
             throw new IllegalArgumentException("timeouts and intervals must be positive");
+        }
+        members = members == null ? java.util.List.of() : java.util.List.copyOf(members);
+        if (members.size() > 1) {
+            if (advertise == null || !members.contains(advertise)) {
+                throw new IllegalArgumentException("this coordinator's address (" + advertise
+                        + ") must be one of the coordinators " + members);
+            }
+            if (new java.util.HashSet<>(members).size() != members.size()) {
+                throw new IllegalArgumentException("coordinator addresses must be distinct: " + members);
+            }
         }
     }
 

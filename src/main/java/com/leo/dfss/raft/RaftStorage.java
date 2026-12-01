@@ -35,4 +35,13 @@ public interface RaftStorage {
      * Entries after it are kept only if {@code keepFollowingEntries} (their prefix matched).
      */
     void saveSnapshot(long index, long term, byte[] data, boolean keepFollowingEntries);
+
+    /**
+     * Whether this member is rejoining an existing group after losing its data, and hasn't yet
+     * received everything a leader had committed. Must survive restarts: such a member mustn't
+     * help elect a leader that is missing changes the group already confirmed.
+     */
+    boolean catchingUp();
+
+    void setCatchingUp(boolean catchingUp);
 }

@@ -69,6 +69,8 @@ final class RaftSimulation {
         @Override public long snapshotTerm() { return disk.snapshotTerm(); }
         @Override public byte[] snapshotData() { return disk.snapshotData(); }
         @Override public void saveSnapshot(long i, long t, byte[] d, boolean k) { write(() -> disk.saveSnapshot(i, t, d, k)); }
+        @Override public boolean catchingUp() { return disk.catchingUp(); }
+        @Override public void setCatchingUp(boolean c) { write(() -> disk.setCatchingUp(c)); }
     }
 
     /**
@@ -314,6 +316,23 @@ final class RaftSimulation {
         SimNode n = nodes.get(id);
         n.boot();
         n.up = true;
+    }
+
+    /**
+     * The node's disk is destroyed: it restarts with empty storage (and an empty state machine),
+     * marked as rejoining (as an operator does for a replacement).
+     * Raft can't promise durability if a majority's disks are lost, but losing one must be safe.
+     */
+    void wipe(String id) {
+        SimNode n = nodes.get(id);
+        crash(id);
+        if (fileRoot != null) {
+            throw new UnsupportedOperationException("wipe is for in-memory runs");
+        }
+        n.disk = new MemoryRaftStorage();
+        n.disk.setCatchingUp(true); // the operator says: this member rejoins after losing its data
+        n.sm = null;
+        restart(id);
     }
 
     /** The node will lose power during one of its next few disk writes. */

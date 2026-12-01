@@ -15,6 +15,7 @@ public final class MemoryRaftStorage implements RaftStorage {
     private long snapshotIndex;
     private long snapshotTerm;
     private byte[] snapshotData;
+    private boolean catchingUp;
 
     @Override public synchronized long currentTerm() { return currentTerm; }
     @Override public synchronized String votedFor() { return votedFor; }
@@ -36,6 +37,9 @@ public final class MemoryRaftStorage implements RaftStorage {
     public synchronized void truncateFrom(long index) {
         entries.removeIf(e -> e.index() >= index);
     }
+
+    @Override public synchronized boolean catchingUp() { return catchingUp; }
+    @Override public synchronized void setCatchingUp(boolean c) { catchingUp = c; }
 
     @Override public synchronized long snapshotIndex() { return snapshotIndex; }
     @Override public synchronized long snapshotTerm() { return snapshotTerm; }

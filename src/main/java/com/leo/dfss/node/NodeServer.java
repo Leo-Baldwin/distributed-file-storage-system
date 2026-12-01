@@ -179,13 +179,14 @@ public class NodeServer {
     private void startCoordinatorClient() {
         coordinatorThread = new Thread(() -> {
             while (running) {
-                try (Socket socket = new Socket(config.coordinatorHost(), config.coordinatorPort())) {
+                // Find the coordinator that leads (with several, any of them may), authenticated both ways
+                int readTimeout = (int) Math.max(30_000, 3 * config.heartbeatIntervalMs());
+                try (com.leo.dfss.client.LeaderLocator.Connection conn = com.leo.dfss.client.LeaderLocator.connect(
+                        config.coordinators(), config.clusterToken(), 0, readTimeout)) {
+                    Socket socket = conn.socket();
                     coordinatorSocket = socket;
-                    TcpMessageReader reader = new TcpMessageReader(socket.getInputStream());
-                    TcpMessageWriter writer = new TcpMessageWriter(socket.getOutputStream());
-
-                    // WELCOME, then prove (mutually) that we both belong to this cluster
-                    com.leo.dfss.transport.Handshake.client(socket, reader, writer, config.clusterToken());
+                    TcpMessageReader reader = conn.reader();
+                    TcpMessageWriter writer = conn.writer();
 
                     register(reader, writer);
                     sendFullInventory(reader, writer);
