@@ -47,6 +47,12 @@ public final class RaftNode {
     public enum Role { FOLLOWER, PRE_CANDIDATE, CANDIDATE, LEADER }
 
     /**
+     * Most command bytes in one AppendRequest (one larger entry still goes alone), so a batch fits
+     * the transport's 16 MiB message limit.
+     */
+    public static final int MAX_APPEND_BYTES = 4 << 20;
+
+    /**
      * Timing, in ticks, and sizes.
      *
      * @param electionTimeoutMin a follower that hears no leader for a random time in
@@ -108,6 +114,7 @@ public final class RaftNode {
     private int electionElapsed;
     private int electionTimeout;
     private int heartbeatElapsed;
+    private long termStartIndex; // index of the no-op we appended on becoming leader
     private final Set<String> votes = new HashSet<>();
     private final Map<String, Progress> progress = new HashMap<>();
     private final Set<String> heardFromThisRound = new HashSet<>(); // check quorum
@@ -162,6 +169,14 @@ public final class RaftNode {
     public long lastApplied() { return lastApplied; }
     public long lastLogIndex() { return log.isEmpty() ? snapshotIndex : log.get(log.size() - 1).index(); }
     public long snapshotIndex() { return snapshotIndex; }
+
+    /**
+     * @return true if this node is leader and has applied its own first entry of the term, so its
+     * state machine holds every committed change: safe to serve reads and act on the state
+     */
+    public boolean isLeaderReady() {
+        return role == Role.LEADER && lastApplied >= termStartIndex;
+    }
 
     /** @return the messages produced since the last call */
     public List<RaftMessage> drainOutbox() {
@@ -317,7 +332,8 @@ public final class RaftNode {
             progress.put(p, ps);
         }
         // A no-op in our own term: committing it also commits every earlier entry (Raft §5.4.2)
-        appendLocal(List.of(new LogEntry(currentTerm, lastLogIndex() + 1, null)));
+        termStartIndex = lastLogIndex() + 1;
+        appendLocal(List.of(new LogEntry(currentTerm, termStartIndex, null)));
         if (clusterSize == 1) {
             advanceCommitIndex();
         }
@@ -551,8 +567,15 @@ public final class RaftNode {
     /** @return the last index sent */
     private long sendEntries(String peer, long from) {
         List<LogEntry> batch = new ArrayList<>();
+        long bytes = 0;
         for (long i = from; i <= lastLogIndex() && batch.size() < settings.maxBatch(); i++) {
-            batch.add(entryAt(i));
+            LogEntry e = entryAt(i);
+            long size = e.command() == null ? 0 : e.command().length;
+            if (!batch.isEmpty() && bytes + size > MAX_APPEND_BYTES) {
+                break;
+            }
+            batch.add(e);
+            bytes += size;
         }
         outbox.add(new AppendRequest(currentTerm, id, peer, from - 1, termAt(from - 1), batch, commitIndex));
         return from - 1 + batch.size();
