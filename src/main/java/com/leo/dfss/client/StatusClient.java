@@ -15,8 +15,7 @@ public class StatusClient {
     }
 
     public StatusResponse fetch() throws IOException {
-        try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
-            return coordinator.request("STATUS_REQUEST", new Object(), null, "STATUS_RESPONSE", StatusResponse.class);
-        }
+        return CoordinatorClient.call(config, "STATUS_REQUEST", new Object(), null, "STATUS_RESPONSE",
+                StatusResponse.class).value();
     }
 }

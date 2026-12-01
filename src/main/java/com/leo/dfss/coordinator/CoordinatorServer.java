@@ -75,6 +75,7 @@ public class CoordinatorServer {
     private final String raftId;
     private final PeerLinks peerLinks; // null when this coordinator works alone
     private volatile long lastNodesSeenProposalMs;
+    private volatile long leaderSinceMs;
     private boolean ledBefore;
     private final ChunkLocations locations = new ChunkLocations();
 
@@ -313,6 +314,34 @@ public class CoordinatorServer {
         }
     }
 
+    /** Not now, but soon: e.g. a new leader still waiting for storage nodes to reconnect. */
+    public static final class RetryLaterException extends RuntimeException {
+        RetryLaterException(String message) {
+            super(message);
+        }
+    }
+
+    /**
+     * @return true while this coordinator has only just taken over (or started) and nodes it
+     * knows of haven't reconnected yet: "no nodes" or "no copies" may just mean "not yet"
+     */
+    public boolean awaitingNodes() {
+        long now = System.currentTimeMillis();
+        // Long enough for every live node to notice and reconnect (nodes retry every couple of
+        // seconds); whoever hasn't come back by then is really down
+        long window = Math.max(2 * config.heartbeatTimeoutMs(), 10_000);
+        if (now - leaderSinceMs > window) {
+            return false;
+        }
+        // Wait only for nodes that were alive recently (sightings are recorded every
+        // nodesSeenIntervalMs), not ones that have been gone for a long time
+        long recentSince = leaderSinceMs - 2 * nodesSeenIntervalMs() - window;
+        for (NodeInfo n : nodes.values()) {
+            if (n.getSessionId() == null && n.getLastSeenEpochMs() >= recentSince) return true;
+        }
+        return false;
+    }
+
     /**
      * Proposes a catalog change and waits until it is applied here.
      *
@@ -327,9 +356,9 @@ public class CoordinatorServer {
         } catch (RaftDriver.NotLeaderException e) {
             throw new NotLeaderException(e.leaderHint());
         } catch (TimeoutException e) {
-            throw new IllegalStateException("The catalog change was not confirmed in time (leadership may be changing); try again");
+            throw new RetryLaterException("The catalog change was not confirmed in time (leadership may be changing); try again");
         } catch (ExecutionException e) {
-            throw new IllegalStateException("The catalog change did not take effect: " + e.getCause().getMessage());
+            throw new RetryLaterException("The catalog change did not take effect (" + e.getCause().getMessage() + "); try again");
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Interrupted while waiting for a catalog change");
@@ -382,6 +411,7 @@ public class CoordinatorServer {
         repairPlanner = new RepairPlanner(this, config.lostAfterMs(), config.taskTtlMs());
         rebuildCatalogViews();
         lastNodesSeenProposalMs = 0;
+        leaderSinceMs = System.currentTimeMillis();
         ledBefore = true;
         System.out.println("This coordinator is now the leader" + (config.replicated() ? " (" + raftId + ")" : ""));
     }
@@ -453,14 +483,17 @@ public class CoordinatorServer {
         }, config.sweepIntervalMs(), config.sweepIntervalMs(), TimeUnit.MILLISECONDS);
     }
 
+    private long nodesSeenIntervalMs() {
+        return Math.max(config.sweepIntervalMs(), config.lostAfterMs() / 10);
+    }
+
     /**
      * Every so often, records in the replicated catalog when each live node was last heard from.
      * Heartbeats themselves stay out of the log (they're frequent and change nothing durable),
      * but a coordinator taking over must know how long a silent node has really been gone.
      */
     private void recordNodesSeen(long now) {
-        long interval = Math.max(config.sweepIntervalMs(), config.lostAfterMs() / 10);
-        if (!isLeader() || now - lastNodesSeenProposalMs < interval) {
+        if (!isLeader() || now - lastNodesSeenProposalMs < nodesSeenIntervalMs()) {
             return;
         }
         Map<String, Long> seen = new java.util.TreeMap<>();
@@ -642,6 +675,9 @@ public class CoordinatorServer {
         int wanted = copies == 0 ? config.replicationFactor() : copies;
 
         List<NodeInfo> targets = selectPlacement(wanted);
+        if (targets.size() < wanted && awaitingNodes()) {
+            throw new RetryLaterException("The coordinator has just taken over and storage nodes are still reconnecting; try again in a moment");
+        }
         if (targets.isEmpty()) {
             throw new IllegalStateException("No active storage nodes available");
         }
@@ -673,6 +709,9 @@ public class CoordinatorServer {
         // Every shard of a chunk must be on a different machine, or losing one machine could
         // take out several shards at once
         List<NodeInfo> targets = selectPlacement(k + m);
+        if (targets.size() < k + m && awaitingNodes()) {
+            throw new RetryLaterException("The coordinator has just taken over and storage nodes are still reconnecting; try again in a moment");
+        }
         if (targets.size() < k + m) {
             throw new IllegalStateException(k + "+" + m + " erasure coding needs " + (k + m)
                     + " machines (failure domains), but only " + targets.size() + " are available");
@@ -750,6 +789,10 @@ public class CoordinatorServer {
         if (file.isEmpty()) {
             return new CommitOutcome("ERROR", 0, "Unknown fileId: " + fileId);
         }
+        if (file.get().status() == FileMetadata.Status.COMPLETE && alreadyCommittedAs(file.get(), chunkHashes)) {
+            // A retry of a commit that took effect (e.g. its reply was lost when leadership moved)
+            return new CommitOutcome("OK", 0, "File committed");
+        }
         if (file.get().status() != FileMetadata.Status.UPLOADING) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + fileId);
         }
@@ -774,6 +817,21 @@ public class CoordinatorServer {
         System.out.println("Committed " + file.get().fileName() + " (" + fileId + "), "
                 + chunkHashes.size() + " chunk(s)");
         return new CommitOutcome("OK", 0, "File committed");
+    }
+
+    /** @return true if the file was committed with exactly this hash list (as sent by the client) */
+    private boolean alreadyCommittedAs(FileMetadata f, List<String> hashes) {
+        List<String> chunks = store.getFileChunks(f.fileId());
+        if (!f.isErasureCoded()) {
+            return chunks.equals(hashes);
+        }
+        List<String> expected = new ArrayList<>();
+        List<List<String>> shards = store.getFileShards(f.fileId());
+        for (int c = 0; c < chunks.size(); c++) {
+            expected.add(chunks.get(c));
+            expected.addAll(shards.get(c));
+        }
+        return expected.equals(hashes);
     }
 
     /**

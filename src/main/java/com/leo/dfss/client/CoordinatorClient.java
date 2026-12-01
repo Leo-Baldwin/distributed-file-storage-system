@@ -69,6 +69,9 @@ final class CoordinatorClient implements AutoCloseable {
         if ("NOT_LEADER".equals(header.getType())) {
             throw new NotLeaderException(header.getData());
         }
+        if ("RETRY_LATER".equals(header.getType())) {
+            throw new RetryLaterException(header.getData());
+        }
         if (!expectedType.equals(header.getType())) {
             throw new IOException("Coordinator error: " + header.getData());
         }
@@ -80,6 +83,43 @@ final class CoordinatorClient implements AutoCloseable {
     static final class NotLeaderException extends IOException {
         NotLeaderException(String hint) {
             super("The coordinator is no longer the leader" + (hint == null || hint.isBlank() ? "" : " (leader: " + hint + ")"));
+        }
+    }
+
+    /** The coordinator can't answer yet (e.g. it just took over and nodes are reconnecting). */
+    static final class RetryLaterException extends IOException {
+        RetryLaterException(String message) {
+            super(message);
+        }
+    }
+
+    /** How long {@link #call} keeps retrying while the cluster settles after a failover. */
+    static final long SETTLE_MS = 30_000;
+
+    /** A reply and its binary body. */
+    record Reply<T>(T value, byte[] body) {
+    }
+
+    /**
+     * One request to the leader, retried while the cluster settles: if leadership moves
+     * (reconnect to the new leader) or the leader asks to retry shortly.
+     */
+    static <T> Reply<T> call(ClientConfig config, String type, Object payload, byte[] body, String expectedType,
+                             Class<T> responseClass) throws IOException {
+        long deadline = System.currentTimeMillis() + SETTLE_MS;
+        while (true) {
+            try (CoordinatorClient c = connect(config)) {
+                T value = c.request(type, payload, body, expectedType, responseClass);
+                return new Reply<>(value, c.lastBody());
+            } catch (NotLeaderException | RetryLaterException e) {
+                if (System.currentTimeMillis() > deadline) throw e;
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
         }
     }
 

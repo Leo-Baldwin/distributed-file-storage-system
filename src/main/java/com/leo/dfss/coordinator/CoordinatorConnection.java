@@ -104,6 +104,8 @@ public class CoordinatorConnection extends Thread {
                     }
                 } catch (CoordinatorServer.NotLeaderException e) {
                     writer.send(notLeader(), null); // leadership moved while handling this request
+                } catch (CoordinatorServer.RetryLaterException e) {
+                    writer.send(new Message("RETRY_LATER", e.getMessage()), null);
                 } catch (JsonSyntaxException | IllegalArgumentException e) {
                     writer.send(new Message("ERROR", "Invalid " + header.getType() + ": " + e.getMessage()), null);
                 }
@@ -248,6 +250,18 @@ public class CoordinatorConnection extends Thread {
             entries.add(chunkHashes.get(c));
             if (file.get().isErasureCoded()) {
                 entries.addAll(shards.get(c));
+            }
+        }
+        if (coordinator.awaitingNodes()) {
+            // Just took over: missing copies may only be unreported ones
+            List<String> held = new ArrayList<>();
+            for (int e = 0; e < entries.size(); e++) {
+                if (!(file.get().isErasureCoded() && e % (1 + file.get().totalShards()) == 0)) held.add(entries.get(e));
+            }
+            if (locations.countUnlocated(held) > 0) {
+                writer.send(new Message("RETRY_LATER", "The coordinator has just taken over and storage nodes are "
+                        + "still reconnecting; try again in a moment"), null);
+                return;
             }
         }
         for (int e = 0; e < entries.size(); e++) {

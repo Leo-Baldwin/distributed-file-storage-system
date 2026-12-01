@@ -147,6 +147,20 @@ class MultiCoordinatorTest {
     }
 
     @Test
+    void anUploadStartedTheMomentACoordinatorTakesOver_waitsForTheNodes() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        cluster.restartCoordinator(); // no node has reconnected yet
+        Path input = randomFile("eager.bin", 100_000, 8);
+        String id = upload(input); // used to fail: "No active storage nodes available"
+        assertEquals(3, cluster.coordinator.getFile(id).orElseThrow().copies());
+        for (String hash : cluster.coordinator.getFileChunks(id)) {
+            assertEquals(3, cluster.coordinator.getChunkLocations().nodesFor(hash).size(),
+                    "placed on all three hosts, not on whichever reconnected first");
+        }
+        assertArrayEquals(Files.readAllBytes(input), download(id, "eager"));
+    }
+
+    @Test
     void aCoordinatorThatWasDown_catchesUpOnReturn() throws Exception {
         cluster = TestCluster.startReplicated(tempDir.resolve("cluster"), 3, 3);
         CoordinatorServer leader = cluster.leader();

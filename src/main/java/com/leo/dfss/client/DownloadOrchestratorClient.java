@@ -74,11 +74,12 @@ public class DownloadOrchestratorClient {
         // just after a Coordinator restart), so wait briefly and ask again before giving up
         long deadline = System.currentTimeMillis() + HOLDER_WAIT_MS;
         while (true) {
-            try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
-                info = coordinator.request("FILES_GET_REQUEST", new FilesGetRequest(fileId), null,
-                        "FILES_GET_RESPONSE", FilesGetResponse.class);
+            {
+                CoordinatorClient.Reply<FilesGetResponse> reply = CoordinatorClient.call(config, "FILES_GET_REQUEST",
+                        new FilesGetRequest(fileId), null, "FILES_GET_RESPONSE", FilesGetResponse.class);
+                info = reply.value();
                 List<NodeEndpoint> nodes = info.nodes() == null ? List.of() : info.nodes();
-                placements = ChunkPlacements.decode(coordinator.lastBody(), nodes.size());
+                placements = ChunkPlacements.decode(reply.body(), nodes.size());
             }
             int entriesPerChunk = 1 + info.dataShards() + info.parityShards();
             if (placements.size() != info.totalChunks() * (info.dataShards() > 0 ? entriesPerChunk : 1)) {

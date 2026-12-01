@@ -97,11 +97,11 @@ public class UploadOrchestratorClient {
         String storedName = cipher == null ? fileName : cipher.encryptName(fileName);
 
         FilesInitResponse init;
-        try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
-            init = coordinator.request("FILES_INIT_REQUEST",
+        try {
+            init = CoordinatorClient.call(config, "FILES_INIT_REQUEST",
                     new FilesInitRequest(storedName, fileSize, config.chunkSizeBytes(), copies, dataShards, parityShards,
                             cipher != null), null,
-                    "FILES_INIT_RESPONSE", FilesInitResponse.class);
+                    "FILES_INIT_RESPONSE", FilesInitResponse.class).value();
         } catch (IOException e) {
             throw new RuntimeException("Failed to start upload with Coordinator: " + e.getMessage(), e);
         }
@@ -262,10 +262,12 @@ public class UploadOrchestratorClient {
     private void commit(String fileId, List<String> hashes, String manifestMac) {
         long deadline = System.currentTimeMillis() + COMMIT_RETRY_TIMEOUT_MS;
         long backoffMs = 50;
-        try (CoordinatorClient coordinator = CoordinatorClient.connect(config)) {
+        try {
             while (true) {
-                FilesCommitAck ack = coordinator.request("FILES_COMMIT", new FilesCommitRequest(fileId, manifestMac),
-                        ChunkHashes.pack(hashes), "FILES_COMMIT_ACK", FilesCommitAck.class);
+                // Each attempt finds the current leader; a commit retried after a failover is
+                // answered OK if the first attempt took effect
+                FilesCommitAck ack = CoordinatorClient.call(config, "FILES_COMMIT", new FilesCommitRequest(fileId, manifestMac),
+                        ChunkHashes.pack(hashes), "FILES_COMMIT_ACK", FilesCommitAck.class).value();
                 if ("OK".equals(ack.status())) {
                     System.err.println("Committed " + fileId);
                     return;

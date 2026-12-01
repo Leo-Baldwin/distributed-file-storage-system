@@ -64,11 +64,16 @@ class CommitTest {
     }
 
     @Test
-    void aFileIsCommittedOnlyOnce() {
+    void aFilesContentsAreFixedOnceCommitted_butRepeatingTheSameCommitIsHarmless() {
         String fileId = startUpload();
         c.chunksAdded("n1", session, hashes);
         assertTrue(c.commitFile(fileId, hashes).ok());
-        assertEquals("ERROR", c.commitFile(fileId, hashes).status());
+        // A client retrying after a failover (its first reply was lost) is told it worked
+        assertTrue(c.commitFile(fileId, hashes).ok());
+        List<String> other = List.of(hashes.get(2), hashes.get(1), hashes.get(0));
+        c.chunksAdded("n1", session, other);
+        assertEquals("ERROR", c.commitFile(fileId, other).status(), "different contents are refused");
+        assertEquals(hashes, c.getFileChunks(fileId));
     }
 
     @Test
