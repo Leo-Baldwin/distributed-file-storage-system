@@ -155,6 +155,16 @@ public final class RaftNode {
             smApplied = snapshotIndex;
         }
         lastApplied = Math.max(smApplied, 0);
+        if (lastApplied > lastLogIndex()) {
+            // The state machine kept more than the log did (e.g. the log's directory was lost):
+            // treat its contents as a snapshot of everything up to there. Its term is unknown, so 0:
+            // such a member can't win an election against one with a real history, and a leader
+            // whose log differs here will replace it with a snapshot of its own.
+            storage.saveSnapshot(lastApplied, 0, stateMachine.snapshot(), false);
+            log.clear();
+            snapshotIndex = lastApplied;
+            snapshotTerm = 0;
+        }
         commitIndex = lastApplied; // anything applied was committed
         resetElectionTimer();
     }

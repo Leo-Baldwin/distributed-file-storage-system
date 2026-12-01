@@ -45,6 +45,7 @@ public final class RaftDriver implements AutoCloseable {
     private final Transport transport;
     private final LeadershipListener listener;
     private final long tickMs;
+    private final int members;
     private final ScheduledExecutorService loop;
     private volatile boolean leaderReady;
     private volatile String leaderId;
@@ -57,6 +58,7 @@ public final class RaftDriver implements AutoCloseable {
         this.transport = transport;
         this.listener = listener;
         this.tickMs = tickMs;
+        this.members = members.size();
         this.loop = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "Raft-" + id);
             t.setDaemon(true);
@@ -64,8 +66,23 @@ public final class RaftDriver implements AutoCloseable {
         });
     }
 
-    /** Starts the clock. */
+    /**
+     * Starts the clock. A single-member group elects itself before this returns (nobody else can
+     * vote, so there is nothing to wait for), so it can accept proposals straight away.
+     */
     public void start() {
+        if (members == 1) {
+            CompletableFuture<Void> elected = new CompletableFuture<>();
+            submit(() -> {
+                for (int i = 0; i < 10_000 && !node.isLeaderReady(); i++) node.tick();
+            });
+            submit(() -> elected.complete(null));
+            try {
+                elected.get(10, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                throw new IllegalStateException("single-member Raft group failed to elect itself", e);
+            }
+        }
         loop.scheduleAtFixedRate(() -> step(node::tick), tickMs, tickMs, TimeUnit.MILLISECONDS);
     }
 

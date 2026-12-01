@@ -193,7 +193,7 @@ final class CatalogBackup {
                     pendingSince.remove(p.mac());
                     known.add(p.mac());
                     generation = Math.max(generation, p.generation());
-                    store.putSetting(SETTING_GENERATION, Long.toString(generation));
+                    coordinator.putSetting(SETTING_GENERATION, Long.toString(generation));
                     mergedAny = true;
                     recovering = false;
                     if (imported > 0) {
@@ -228,7 +228,7 @@ final class CatalogBackup {
         if (snapshot == null || snapshot.generation() != p.generation() || snapshot.files() == null) {
             throw new IOException("catalog contents don't match their pointer");
         }
-        return store.importCatalog(snapshot.files(), System.currentTimeMillis());
+        return coordinator.importCatalog(snapshot.files(), System.currentTimeMillis());
     }
 
     /** Takes a backup if the catalog changed and every reported backup has been merged. */
@@ -280,8 +280,8 @@ final class CatalogBackup {
                 known.add(pointer.mac());
                 current = pointer;
             }
-            store.putSetting(SETTING_GENERATION, Long.toString(gen));
-            store.putSetting(SETTING_POINTER, pointer.toJson());
+            coordinator.putSetting(SETTING_GENERATION, Long.toString(gen));
+            coordinator.putSetting(SETTING_POINTER, pointer.toJson());
             coordinator.catalogChunksChanged(previous, hashes);
 
             String json = pointer.toJson();

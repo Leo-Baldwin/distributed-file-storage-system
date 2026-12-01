@@ -1,7 +1,12 @@
 package com.leo.dfss.coordinator;
 
 import com.leo.dfss.config.CoordinatorConfig;
+import com.leo.dfss.meta.CatalogCommand;
+import com.leo.dfss.meta.CatalogStateMachine;
 import com.leo.dfss.meta.MetadataStore;
+import com.leo.dfss.raft.FileRaftStorage;
+import com.leo.dfss.raft.RaftDriver;
+import com.leo.dfss.raft.RaftNode;
 
 import java.io.IOException;
 import java.net.ServerSocket;
@@ -25,6 +30,11 @@ import java.util.concurrent.*;
  *   from the nodes' own reports.
  * - Tracks node health with heartbeats and chooses where new data is placed.
  * - Never handles file bytes.
+ *
+ * Every change to the catalog goes through the coordinators' replicated log ({@link RaftDriver}):
+ * it is proposed, committed by a majority, then applied by each coordinator to its own catalog
+ * ({@link CatalogStateMachine}). A lone coordinator is a group of one and takes the same path.
+ * In-memory views derived from the catalog (required copies, stripes) follow the applied log.
  *
  * Threading model:
  * - One thread per client connection (CoordinatorConnection).
@@ -51,8 +61,18 @@ public class CoordinatorServer {
     /** Most shards (k + m) per erasure-coded chunk. */
     public static final int MAX_SHARDS = 32;
 
+    /** How long a catalog change may take to be confirmed by the replicated log. */
+    static final long PROPOSE_TIMEOUT_MS = 10_000;
+    /** Raft clock: elections after 0.5 to 1 s of silence, heartbeats every 100 ms. */
+    static final long RAFT_TICK_MS = 50;
+    static final RaftNode.Settings RAFT_SETTINGS = new RaftNode.Settings(10, 20, 2, 10_000, 256, 1 << 20);
+
     private final CoordinatorConfig config;
     private final MetadataStore store;
+    private final CatalogStateMachine catalog;
+    private final FileRaftStorage raftStorage;
+    private final RaftDriver raft;
+    private volatile long lastNodesSeenProposalMs;
     private final ChunkLocations locations = new ChunkLocations();
 
     // For every chunk of a committed file: how many copies it must have (the repair loop's checklist)
@@ -120,6 +140,21 @@ public class CoordinatorServer {
         for (String h : catalogBackup.currentChunks()) {
             requiredCopies.merge(h, CatalogBackup.COPIES, Math::max);
         }
+        this.catalog = new CatalogStateMachine(store, new CatalogStateMachine.Listener() {
+            @Override
+            public void applied(CatalogCommand command, Object result) {
+                onCatalogApplied(command, result);
+            }
+
+            @Override
+            public void replaced() {
+                rebuildCatalogViews();
+            }
+        });
+        this.raftStorage = new FileRaftStorage(config.dataDir().resolve("raft"));
+        this.raft = new RaftDriver("self", List.of("self"), raftStorage, catalog, RAFT_SETTINGS, RAFT_TICK_MS,
+                message -> { }, this::onLeadershipChanged);
+        raft.start(); // a lone coordinator leads at once
     }
 
     public static void main(String[] args) {
@@ -174,7 +209,7 @@ public class CoordinatorServer {
             sweeper.shutdownNow();
             repairLoop.shutdownNow();
             shutdownAllConnections();
-            store.close();
+            closeCatalog();
             stopped.countDown();
         }
     }
@@ -207,7 +242,7 @@ public class CoordinatorServer {
     public void shutdown() {
         running = false;
         if (serverSocket == null) {
-            store.close(); // start() never ran, so its finally block won't close the store
+            closeCatalog(); // start() never ran, so its finally block won't close the store
             return;
         }
         try {
@@ -221,6 +256,99 @@ public class CoordinatorServer {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /** Stops the replicated log first (it writes to the catalog), then closes storage. */
+    private void closeCatalog() {
+        raft.close();
+        raftStorage.close();
+        store.close();
+    }
+
+    // ------------------------------------------------------------------ the replicated catalog
+
+    /** A catalog change can't be made here: this coordinator isn't the leader. */
+    public static final class NotLeaderException extends RuntimeException {
+        private final String leaderHint;
+
+        NotLeaderException(String leaderHint) {
+            super(leaderHint == null ? "This coordinator is not the leader, and no leader is known yet; try again shortly"
+                    : "This coordinator is not the leader; the leader is " + leaderHint);
+            this.leaderHint = leaderHint;
+        }
+
+        /** @return the leader's address, or null if none is known yet */
+        public String leaderHint() {
+            return leaderHint;
+        }
+    }
+
+    /**
+     * Proposes a catalog change and waits until it is applied here.
+     *
+     * @return what the change did (see {@link MetadataStore#apply})
+     * @throws NotLeaderException    if this coordinator isn't the leader
+     * @throws IllegalStateException if it wasn't confirmed (e.g. leadership changed meanwhile)
+     */
+    Object propose(CatalogCommand command) {
+        try {
+            long index = raft.proposeAndWait(CatalogCommand.encode(command), PROPOSE_TIMEOUT_MS);
+            return catalog.resultOf(index);
+        } catch (RaftDriver.NotLeaderException e) {
+            throw new NotLeaderException(e.leaderHint());
+        } catch (TimeoutException e) {
+            throw new IllegalStateException("The catalog change was not confirmed in time (leadership may be changing); try again");
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("The catalog change did not take effect: " + e.getCause().getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Interrupted while waiting for a catalog change");
+        }
+    }
+
+    /** @return true if this coordinator is the leader with a fully up-to-date catalog */
+    public boolean isLeader() {
+        return raft.isLeaderReady();
+    }
+
+    private void onLeadershipChanged(boolean leader) {
+        System.out.println(leader ? "This coordinator is now the leader" : "This coordinator is no longer the leader");
+    }
+
+    /** Keeps in-memory views in step with the catalog as each change is applied (Raft thread). */
+    private void onCatalogApplied(CatalogCommand command, Object result) {
+        if (command instanceof CatalogCommand.CommitFile c && Boolean.TRUE.equals(result)) {
+            int copies = store.getFile(c.fileId()).map(FileMetadata::copies).orElse(config.replicationFactor());
+            if (c.shardHashes() == null) {
+                // From now on the repair loop keeps these chunks at the file's copy count
+                for (String hash : c.chunkHashes()) {
+                    requiredCopies.merge(hash, copies, Math::max);
+                }
+            } else {
+                FileMetadata f = store.getFile(c.fileId()).orElseThrow();
+                List<MetadataStore.Stripe> added = new ArrayList<>(c.shardHashes().size());
+                for (int i = 0; i < c.shardHashes().size(); i++) {
+                    added.add(new MetadataStore.Stripe(c.fileId(), i, f.dataShards(), f.parityShards(), c.shardHashes().get(i)));
+                    shardHashes.addAll(c.shardHashes().get(i));
+                }
+                synchronized (stripes) {
+                    stripes.addAll(added); // one copy, not one per stripe
+                }
+            }
+            catalogBackup.markDirty();
+        } else if (command instanceof CatalogCommand.ImportCatalog && result instanceof Integer n && n > 0) {
+            reloadCatalog();
+        }
+    }
+
+    /** The whole catalog was replaced (a snapshot from the leader): rebuild every derived view. */
+    private void rebuildCatalogViews() {
+        requiredCopies.clear();
+        synchronized (stripes) {
+            stripes.clear();
+            shardHashes.clear();
+        }
+        reloadCatalog();
     }
 
     /**
@@ -249,7 +377,31 @@ public class CoordinatorServer {
                     System.out.println("Node " + node.getNodeId() + " is DOWN");
                 }
             }
+            recordNodesSeen(now);
         }, config.sweepIntervalMs(), config.sweepIntervalMs(), TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Every so often, records in the replicated catalog when each live node was last heard from.
+     * Heartbeats themselves stay out of the log (they're frequent and change nothing durable),
+     * but a coordinator taking over must know how long a silent node has really been gone.
+     */
+    private void recordNodesSeen(long now) {
+        long interval = Math.max(config.sweepIntervalMs(), config.lostAfterMs() / 10);
+        if (!isLeader() || now - lastNodesSeenProposalMs < interval) {
+            return;
+        }
+        Map<String, Long> seen = new java.util.TreeMap<>();
+        for (NodeInfo n : nodes.values()) {
+            if (n.getStatus() == NodeInfo.Status.UP) seen.put(n.getNodeId(), n.getLastSeenEpochMs());
+        }
+        lastNodesSeenProposalMs = now;
+        if (seen.isEmpty()) return;
+        try {
+            propose(new CatalogCommand.NodesSeen(seen));
+        } catch (RuntimeException e) {
+            System.out.println("Couldn't record node last-seen times: " + e.getMessage());
+        }
     }
 
     /**
@@ -429,7 +581,7 @@ public class CoordinatorServer {
 
         FileMetadata file = new FileMetadata(UUID.randomUUID().toString(), filename, totalSizeBytes,
                 chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), wanted, 0, 0, encrypted);
-        store.insertFile(file);
+        insertFile(file);
 
         System.out.println("Upload started: " + file.fileName() + " (" + file.fileId() + ") -> "
                 + targets.stream().map(NodeInfo::getNodeId).toList());
@@ -455,10 +607,16 @@ public class CoordinatorServer {
         }
         FileMetadata file = new FileMetadata(UUID.randomUUID().toString(), filename, totalSizeBytes,
                 chunkSizeBytes, FileMetadata.Status.UPLOADING, System.currentTimeMillis(), 1, k, m, encrypted);
-        store.insertFile(file);
+        insertFile(file);
         System.out.println("Erasure-coded upload started: " + file.fileName() + " (" + file.fileId() + ", "
                 + k + "+" + m + ")");
         return new UploadPlan(file, targets, null);
+    }
+
+    private void insertFile(FileMetadata file) {
+        if (!Boolean.TRUE.equals(propose(new CatalogCommand.InsertFile(file)))) {
+            throw new IllegalStateException("File ID collision; please retry"); // a random UUID: practically impossible
+        }
     }
 
     /**
@@ -536,14 +694,11 @@ public class CoordinatorServer {
             return new CommitOutcome("MISSING_CHUNKS", missing, missing + " chunk(s) not yet held by any node");
         }
 
-        if (!store.commitFile(fileId, chunkHashes, null, manifestMac, System.currentTimeMillis())) {
+        // The required-copies checklist is updated as the commit is applied (onCatalogApplied)
+        if (!Boolean.TRUE.equals(propose(new CatalogCommand.CommitFile(fileId, List.copyOf(chunkHashes), null,
+                manifestMac, System.currentTimeMillis())))) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + fileId);
         }
-        // From now on the repair loop keeps these chunks at the file's copy count
-        for (String hash : chunkHashes) {
-            requiredCopies.merge(hash, file.get().copies(), Math::max);
-        }
-        catalogBackup.markDirty();
         System.out.println("Committed " + file.get().fileName() + " (" + fileId + "), "
                 + chunkHashes.size() + " chunk(s)");
         return new CommitOutcome("OK", 0, "File committed");
@@ -572,18 +727,11 @@ public class CoordinatorServer {
         if (missing > 0) {
             return new CommitOutcome("MISSING_CHUNKS", missing, missing + " shard(s) not yet held by any node");
         }
-        if (!store.commitFile(file.fileId(), chunkHashes, shards, manifestMac, System.currentTimeMillis())) {
+        // Stripes are recorded as the commit is applied (onCatalogApplied)
+        if (!Boolean.TRUE.equals(propose(new CatalogCommand.CommitFile(file.fileId(), chunkHashes, shards,
+                manifestMac, System.currentTimeMillis())))) {
             return new CommitOutcome("ERROR", 0, "File is not uploading: " + file.fileId());
         }
-        List<MetadataStore.Stripe> added = new ArrayList<>(shards.size());
-        for (int c = 0; c < shards.size(); c++) {
-            added.add(new MetadataStore.Stripe(file.fileId(), c, file.dataShards(), file.parityShards(), shards.get(c)));
-            shardHashes.addAll(shards.get(c));
-        }
-        synchronized (stripes) {
-            stripes.addAll(added); // one copy, not one per stripe
-        }
-        catalogBackup.markDirty();
         System.out.println("Committed " + file.fileName() + " (" + file.fileId() + "), " + shards.size()
                 + " chunk(s) as " + file.dataShards() + "+" + file.parityShards() + " stripes");
         return new CommitOutcome("OK", 0, "File committed");
@@ -631,13 +779,22 @@ public class CoordinatorServer {
     /**
      * @param freeBytes free space the node reported at registration (negative if unknown)
      */
-    public synchronized String registerNode(String nodeId, String host, int port, long capacityBytes,
-                                            long freeBytes, String failureDomain) {
-        long now = System.currentTimeMillis();
-
+    public String registerNode(String nodeId, String host, int port, long capacityBytes,
+                               long freeBytes, String failureDomain) {
         if (nodeId == null || nodeId.isBlank()) return null;
         if (host == null || host.isBlank()) return null;
         if (port <= 0) return null;
+        String domain = (failureDomain == null || failureDomain.isBlank()) ? nodeId : failureDomain;
+        // Record the node's identity in the replicated catalog first (only if it changed): it
+        // must be known to whichever coordinator leads next. May throw NotLeaderException.
+        persistIfChanged(new MetadataStore.StoredNode(nodeId, host, port, domain, capacityBytes,
+                freeBytes, System.currentTimeMillis()));
+        return registerLocally(nodeId, host, port, capacityBytes, freeBytes, domain);
+    }
+
+    private synchronized String registerLocally(String nodeId, String host, int port, long capacityBytes,
+                                                long freeBytes, String domain) {
+        long now = System.currentTimeMillis();
 
         NodeInfo previous = nodes.get(nodeId);
         if (previous != null && previous.getStatus() == NodeInfo.Status.UP
@@ -648,12 +805,10 @@ public class CoordinatorServer {
                     + " (duplicate node ID? copied data directory?)");
         }
 
-        String domain = (failureDomain == null || failureDomain.isBlank()) ? nodeId : failureDomain;
         String sessionId = UUID.randomUUID().toString();
         NodeInfo node = new NodeInfo(nodeId, host, port, capacityBytes, domain, sessionId, freeBytes, now);
         locations.clearNode(nodeId);
         nodes.put(nodeId, node);
-        persist(node);
 
         System.out.println("Node " + node.getNodeId() + " registered at " + host + ":" + port
                 + " (domain " + domain + ")");
@@ -676,8 +831,7 @@ public class CoordinatorServer {
         if (node == null || !node.isSession(sessionId)) {
             return false;
         }
-        node.updateHeartbeat(timeStampEpochMs, freeBytes);
-        persist(node);
+        node.updateHeartbeat(timeStampEpochMs, freeBytes); // soft state: not replicated (see recordNodesSeen)
         return true;
     }
 
@@ -738,9 +892,56 @@ public class CoordinatorServer {
         return true;
     }
 
-    private void persist(NodeInfo n) {
-        store.upsertNode(new MetadataStore.StoredNode(n.getNodeId(), n.getHost(), n.getPort(),
-                n.getFailureDomain(), n.getCapacityBytes(), n.getFreeBytes(), n.getLastSeenEpochMs()));
+    /** Proposes the node's record if it is new or its address, domain or capacity changed. */
+    private void persistIfChanged(MetadataStore.StoredNode n) {
+        for (MetadataStore.StoredNode s : store.loadNodes()) {
+            if (s.nodeId().equals(n.nodeId()) && s.host().equals(n.host()) && s.port() == n.port()
+                    && s.failureDomain().equals(n.failureDomain()) && s.capacityBytes() == n.capacityBytes()) {
+                return;
+            }
+        }
+        propose(new CatalogCommand.UpsertNode(n));
+    }
+
+    /** Proposes a catalog setting (catalog backup bookkeeping). */
+    void putSetting(String key, String value) {
+        propose(new CatalogCommand.PutSetting(key, value));
+    }
+
+    /**
+     * Merges files from a catalog backup through the replicated log. The whole backup is validated
+     * first (all or nothing); large ones go in several log entries, each kept under the size of
+     * one Raft message.
+     *
+     * @return number of files added
+     * @throws IllegalArgumentException if any entry is malformed (nothing is imported)
+     */
+    int importCatalog(List<com.leo.dfss.meta.CatalogSnapshot.FileEntry> files, long importedEpochMs) {
+        MetadataStore.validateCatalog(files);
+        int imported = 0;
+        List<com.leo.dfss.meta.CatalogSnapshot.FileEntry> batch = new ArrayList<>();
+        long batchBytes = 0;
+        for (com.leo.dfss.meta.CatalogSnapshot.FileEntry f : files) {
+            long size = 256L + 32L * (f.chunkHashes().size()
+                    + f.shardHashes().stream().mapToLong(List::size).sum());
+            if (!batch.isEmpty() && batchBytes + size > RaftNode.MAX_APPEND_BYTES / 2) {
+                imported += importBatch(batch, importedEpochMs);
+                batch = new ArrayList<>();
+                batchBytes = 0;
+            }
+            batch.add(f);
+            batchBytes += size;
+        }
+        if (!batch.isEmpty() || files.isEmpty()) {
+            imported += importBatch(batch, importedEpochMs);
+        }
+        return imported;
+    }
+
+    private int importBatch(List<com.leo.dfss.meta.CatalogSnapshot.FileEntry> batch, long importedEpochMs) {
+        Object r = propose(new CatalogCommand.ImportCatalog(List.copyOf(batch), importedEpochMs));
+        if (r instanceof IllegalArgumentException e) throw e;
+        return r instanceof Integer n ? n : 0;
     }
 
     /** @return the node registry (nodeId → NodeInfo) */
