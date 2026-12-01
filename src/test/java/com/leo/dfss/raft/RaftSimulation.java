@@ -335,6 +335,17 @@ final class RaftSimulation {
         restart(id);
     }
 
+    /**
+     * Only Raft's own storage is lost (term, vote, log, snapshot); the state machine, which
+     * persists itself, survives. Nobody tells the node: it must notice and act as rejoining.
+     */
+    void loseRaftLog(String id) {
+        SimNode n = nodes.get(id);
+        crash(id);
+        n.disk = new MemoryRaftStorage();
+        restart(id);
+    }
+
     /** The node will lose power during one of its next few disk writes. */
     void crashDuringAWrite(String id, int withinWrites) {
         nodes.get(id).storage.writesUntilCrash = withinWrites;

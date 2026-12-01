@@ -709,21 +709,23 @@ public final class MetadataStore implements AutoCloseable {
         }
     }
 
-    /** @return a complete copy of the database, including how far through the log it is */
+    /**
+     * @return a complete copy of the database, including how far through the log it is. Moves the
+     * write-ahead log into the database file, then reads the file: much cheaper than rebuilding it
+     * (this runs on the Raft thread). Consistent because this method holds the store's lock, and
+     * this connection is the only one.
+     */
     public synchronized byte[] snapshot() {
-        Path tmp = dbFile.resolveSibling(dbFile.getFileName() + ".snapshot-" + System.nanoTime());
         try {
-            try (Statement st = db.createStatement()) {
-                st.execute("VACUUM INTO '" + tmp.toString().replace("'", "''") + "'");
+            try (Statement st = db.createStatement();
+                 ResultSet rs = st.executeQuery("PRAGMA wal_checkpoint(TRUNCATE)")) {
+                if (rs.next() && rs.getInt(1) != 0) {
+                    throw new IllegalStateException("the catalog database is busy; cannot snapshot it");
+                }
             }
-            return Files.readAllBytes(tmp);
+            return Files.readAllBytes(dbFile);
         } catch (SQLException | java.io.IOException e) {
             throw new IllegalStateException("Cannot snapshot the catalog", e);
-        } finally {
-            try {
-                Files.deleteIfExists(tmp);
-            } catch (java.io.IOException ignored) {
-            }
         }
     }
 

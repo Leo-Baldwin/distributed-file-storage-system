@@ -124,6 +124,62 @@ class RaftDriverTest {
     }
 
     @Test
+    void aStateMachineFailure_stopsTheMemberCompletely_neverSkippingTheEntry() throws Exception {
+        List<String> applied = Collections.synchronizedList(new ArrayList<>());
+        boolean[] failedOnce = {false};
+        StateMachine flaky = new StateMachine() {
+            @Override public void apply(long index, byte[] c) {
+                String s = new String(c, StandardCharsets.UTF_8);
+                if (s.equals("c3") && !failedOnce[0]) {
+                    failedOnce[0] = true;
+                    try {
+                        Thread.sleep(300); // a struggling disk: more work queues up meanwhile
+                    } catch (InterruptedException ignored) {
+                    }
+                    throw new IllegalStateException("disk error");
+                }
+                applied.add(s);
+            }
+            @Override public byte[] snapshot() { return new byte[0]; }
+            @Override public void restore(byte[] s) { }
+            @Override public long lastAppliedIndex() { return 0; }
+        };
+        boolean[] fatal = {false};
+        List<Boolean> leadership = Collections.synchronizedList(new ArrayList<>());
+        RaftDriver d = new RaftDriver("solo", List.of("solo"), new MemoryRaftStorage(), flaky, SETTINGS, 10,
+                m -> { }, leadership::add, () -> fatal[0] = true);
+        d.start();
+        try {
+            for (int i = 0; i < 3; i++) d.proposeAndWait(b("c" + i), 2_000);
+            // c3 fails; c4..c7 are already queued behind it and must not run afterwards
+            List<Thread> proposers = new ArrayList<>();
+            for (int i = 3; i < 8; i++) {
+                String cmd = "c" + i;
+                Thread t = new Thread(() -> {
+                    try {
+                        d.proposeAndWait(b(cmd), 1_000);
+                    } catch (Exception ignored) {
+                    }
+                });
+                proposers.add(t);
+                t.start();
+                if (i == 3) Thread.sleep(50); // c3 first; the rest arrive while it is failing
+            }
+            for (Thread t : proposers) t.join();
+            await(d::hasFailed, "the failure to stop the member");
+            assertFalse(d.isLeaderReady(), "a failed member mustn't present itself as leader");
+            assertTrue(fatal[0], "the owner is told");
+            assertEquals(List.of(true, false), leadership);
+            assertThrows(java.util.concurrent.ExecutionException.class, () -> d.proposeAndWait(b("c4"), 1_000),
+                    "proposals are refused at once");
+            Thread.sleep(100);
+            assertEquals(List.of("c0", "c1", "c2"), applied, "nothing after the failed entry was applied");
+        } finally {
+            d.close();
+        }
+    }
+
+    @Test
     void aSingleMember_leadsAlone() throws Exception {
         start("solo", List.of("solo"));
         await(() -> leader() != null, "the single member to lead");

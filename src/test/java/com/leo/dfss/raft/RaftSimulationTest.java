@@ -192,6 +192,27 @@ class RaftSimulationTest {
     }
 
     @Test
+    void aMemberThatLostOnlyItsRaftLog_rejoinsWhileTheClusterIsIdle_andCatchesUp() {
+        RaftSimulation sim = new RaftSimulation(3, 11, FAST, null, true); // state machines persist
+        sim.run(60);
+        for (int i = 0; i < 6; i++) {
+            sim.proposeToLeader();
+            sim.run(3);
+        }
+        sim.run(40); // everyone applied everything: the leader records it as fully matched
+        String follower = sim.ids.stream().filter(i -> !i.equals(sim.leader().id)).findFirst().orElseThrow();
+        sim.loseRaftLog(follower);
+        sim.run(100); // idle: only heartbeats
+        assertTrue(sim.nodes.get(follower).disk.catchingUp(), "it noticed its Raft log was lost");
+        for (int i = 0; i < 5; i++) {
+            sim.proposeToLeader();
+            sim.run(3);
+        }
+        sim.healAndCheckConvergence(1000); // used to stay stuck at its old position forever
+        assertFalse(sim.nodes.get(follower).disk.catchingUp());
+    }
+
+    @Test
     void inStep_eachEntryIsSentToEachFollowerOnce() {
         RaftSimulation sim = new RaftSimulation(3, 7, FAST);
         sim.faults = new RaftSimulation.Faults(0, 0, 4, 4); // slow links: many entries in flight at once

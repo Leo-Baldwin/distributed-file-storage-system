@@ -73,7 +73,7 @@ final class CoordinatorClient implements AutoCloseable {
             throw new RetryLaterException(header.getData());
         }
         if (!expectedType.equals(header.getType())) {
-            throw new IOException("Coordinator error: " + header.getData());
+            throw new CoordinatorErrorException("Coordinator error: " + header.getData());
         }
         lastResponse = resp;
         return gson.fromJson(header.getData(), responseClass);
@@ -83,6 +83,13 @@ final class CoordinatorClient implements AutoCloseable {
     static final class NotLeaderException extends IOException {
         NotLeaderException(String hint) {
             super("The coordinator is no longer the leader" + (hint == null || hint.isBlank() ? "" : " (leader: " + hint + ")"));
+        }
+    }
+
+    /** The coordinator answered with an error: a real answer, not worth retrying. */
+    static final class CoordinatorErrorException extends IOException {
+        CoordinatorErrorException(String message) {
+            super(message);
         }
     }
 
@@ -102,17 +109,27 @@ final class CoordinatorClient implements AutoCloseable {
 
     /**
      * One request to the leader, retried while the cluster settles: if leadership moves
-     * (reconnect to the new leader) or the leader asks to retry shortly.
+     * (reconnect to the new leader), the leader asks to retry shortly, or the connection drops
+     * mid-request (e.g. the leader died before replying; every request is safe to repeat: a
+     * repeated commit is recognised, a repeated upload start only leaves an unused record).
+     * An error answer is final. With a single coordinator, being unable to connect at all fails
+     * at once, as there is nobody else to try.
      */
     static <T> Reply<T> call(ClientConfig config, String type, Object payload, byte[] body, String expectedType,
                              Class<T> responseClass) throws IOException {
         long deadline = System.currentTimeMillis() + SETTLE_MS;
         while (true) {
+            boolean connected = false;
             try (CoordinatorClient c = connect(config)) {
+                connected = true;
                 T value = c.request(type, payload, body, expectedType, responseClass);
                 return new Reply<>(value, c.lastBody());
-            } catch (NotLeaderException | RetryLaterException e) {
-                if (System.currentTimeMillis() > deadline) throw e;
+            } catch (CoordinatorErrorException e) {
+                throw e;
+            } catch (IOException e) {
+                boolean settling = e instanceof NotLeaderException || e instanceof RetryLaterException;
+                boolean worthRetrying = settling || connected || config.coordinators().size() > 1;
+                if (!worthRetrying || System.currentTimeMillis() > deadline) throw e;
                 try {
                     Thread.sleep(300);
                 } catch (InterruptedException ie) {

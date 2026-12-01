@@ -363,7 +363,7 @@ For nodes on other machines, add `--coordinator <host>:9000`. If clients should 
 java -jar target/dfs.jar coordinator --cluster-token-file cluster.token \
   --coordinators host-a:9000,host-b:9000,host-c:9000 --advertise host-a:9000
 ```
-Give nodes and clients the whole list, and they follow whichever coordinator leads: `--coordinator host-a:9000,host-b:9000,host-c:9000`. If a coordinator's disk is lost, start its replacement with an empty `--data-dir` and `--rejoin`. It is refilled from the others, and it holds back its vote until it has caught up, so it can't help elect a leader that is missing confirmed changes. `scripts/failover-drill.sh` runs three coordinators and three nodes locally and kills the leader with `kill -9` in the middle of an upload.
+Give nodes and clients the whole list, and they follow whichever coordinator leads: `--coordinator host-a:9000,host-b:9000,host-c:9000`. If a coordinator's disk is lost, start its replacement with an empty `--data-dir` and `--rejoin`. It is refilled from the others, and it holds back its vote until it has caught up, so it can't help elect a leader that is missing confirmed changes. Until then it doesn't count towards the majority: with three coordinators, don't let a second one go down while a replacement is catching up (normally a few seconds). If only a coordinator's `raft/` folder is lost and its catalog survives, it notices and behaves as if started with `--rejoin`. If a coordinator's disk fails while it is running, it shuts itself down rather than carry on with a catalog that might lag the others. `scripts/failover-drill.sh` runs three coordinators and three nodes locally and kills the leader with `kill -9` in the middle of an upload.
 
 **3. Upload a file** (prints the file ID):
 ```bash

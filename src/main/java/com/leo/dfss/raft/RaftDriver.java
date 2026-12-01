@@ -51,9 +51,22 @@ public final class RaftDriver implements AutoCloseable {
     private volatile String leaderId;
     private volatile long lastApplied;
     private volatile boolean closed;
+    private volatile boolean failed;
+    private final Runnable onFatal;
 
     public RaftDriver(String id, List<String> members, RaftStorage storage, StateMachine stateMachine,
                       RaftNode.Settings settings, long tickMs, Transport transport, LeadershipListener listener) {
+        this(id, members, storage, stateMachine, settings, tickMs, transport, listener, () -> { });
+    }
+
+    /**
+     * @param onFatal called (on the driver thread) if storage or the state machine fails: this
+     *                member has stopped and must not keep serving (its state may lag the group's)
+     */
+    public RaftDriver(String id, List<String> members, RaftStorage storage, StateMachine stateMachine,
+                      RaftNode.Settings settings, long tickMs, Transport transport, LeadershipListener listener,
+                      Runnable onFatal) {
+        this.onFatal = onFatal;
         this.node = new RaftNode(id, members, storage, stateMachine, new Random(), settings);
         this.transport = transport;
         this.listener = listener;
@@ -103,6 +116,9 @@ public final class RaftDriver implements AutoCloseable {
             throws NotLeaderException, TimeoutException, ExecutionException, InterruptedException {
         record Proposed(CompletableFuture<Boolean> outcome, long index) {
         }
+        if (failed) {
+            throw new ExecutionException(new IllegalStateException("this member stopped after a storage failure"));
+        }
         CompletableFuture<Proposed> submitted = new CompletableFuture<>();
         submit(() -> {
             CompletableFuture<Boolean> outcome = node.propose(command);
@@ -129,24 +145,42 @@ public final class RaftDriver implements AutoCloseable {
         return leaderId;
     }
 
+    /** @return true if a storage or state machine failure stopped this member */
+    public boolean hasFailed() {
+        return failed;
+    }
+
     /** @return the last log index applied to the state machine */
     public long lastApplied() {
         return lastApplied;
     }
 
-    /** Stops the driver thread (pending proposals are abandoned). */
+    /**
+     * Stops the driver thread (pending proposals are abandoned). It is not interrupted: an
+     * interrupt during a disk write closes the file mid-append.
+     */
     @Override
     public void close() {
         closed = true;
-        loop.shutdownNow();
+        loop.shutdown(); // the clock stops; queued events finish (they return quickly once closed)
         try {
-            loop.awaitTermination(5, TimeUnit.SECONDS);
+            if (!loop.awaitTermination(5, TimeUnit.SECONDS)) {
+                loop.shutdownNow();
+            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         if (leaderReady) {
             leaderReady = false;
             listener.leadershipChanged(false);
+        }
+    }
+
+    private static void safely(Runnable r) {
+        try {
+            r.run();
+        } catch (Throwable ignored) {
+            // already failing
         }
     }
 
@@ -161,14 +195,26 @@ public final class RaftDriver implements AutoCloseable {
 
     /** Runs one event, then sends the node's output and reports any change of leadership. */
     private void step(Runnable action) {
+        if (failed) {
+            return; // stopped by a failure: nothing further may run
+        }
         try {
             action.run();
-        } catch (RuntimeException e) {
-            // A storage or state machine failure: Raft can't safely continue on this member
-            System.out.println("FATAL Raft error, stopping this member's consensus: " + e);
-            e.printStackTrace();
+        } catch (Throwable e) {
+            // A storage or state machine failure (or e.g. out of memory): this member can't safely
+            // continue. Nothing queued may run after it (it could apply later entries past the one
+            // that failed), and it must stop presenting itself as leader at once.
+            failed = true;
             closed = true;
+            System.out.println("FATAL Raft error, stopping this member: " + e);
+            e.printStackTrace();
             loop.shutdown();
+            leaderId = null;
+            if (leaderReady) {
+                leaderReady = false;
+                safely(() -> listener.leadershipChanged(false));
+            }
+            safely(onFatal);
             return;
         }
         for (RaftMessage m : node.drainOutbox()) {

@@ -76,6 +76,16 @@ public class CoordinatorServer {
     private final PeerLinks peerLinks; // null when this coordinator works alone
     private volatile long lastNodesSeenProposalMs;
     private volatile long leaderSinceMs;
+    // True only once this coordinator has finished setting itself up as leader; cleared first
+    // thing when leadership is lost, so nothing acts as leader on half-built or stale state
+    private volatile boolean leading;
+    // Leadership setup runs here, not on the Raft thread: rebuilding views of a large catalog
+    // must not delay Raft's heartbeats (that would cause needless elections)
+    private final ExecutorService leadershipWork = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "CoordinatorLeadership");
+        t.setDaemon(true);
+        return t;
+    });
     private boolean ledBefore;
     private final ChunkLocations locations = new ChunkLocations();
 
@@ -169,14 +179,32 @@ public class CoordinatorServer {
             this.peerLinks = new PeerLinks(config.members().stream().filter(m -> !m.equals(config.advertise())).toList(),
                     config.clusterToken());
             this.raft = new RaftDriver(raftId, config.members().stream().map(Object::toString).toList(), raftStorage,
-                    catalog, RAFT_SETTINGS, RAFT_TICK_MS, peerLinks, this::onLeadershipChanged);
+                    catalog, RAFT_SETTINGS, RAFT_TICK_MS, peerLinks, this::onLeadershipChanged, this::onRaftFailure);
         } else {
             this.raftId = "self";
             this.peerLinks = null;
             this.raft = new RaftDriver(raftId, List.of(raftId), raftStorage, catalog, RAFT_SETTINGS, RAFT_TICK_MS,
-                    message -> { }, this::onLeadershipChanged);
+                    message -> { }, this::onLeadershipChanged, this::onRaftFailure);
         }
         raft.start(); // a lone coordinator leads at once; several elect one within a second or so
+        try {
+            leadershipWork.submit(() -> { }).get(); // a lone coordinator is fully set up on return
+        } catch (Exception e) {
+            throw new IllegalStateException("Coordinator setup failed", e);
+        }
+    }
+
+    /**
+     * The replicated log stopped on a storage failure: this coordinator's catalog may now lag the
+     * others', so it must not carry on serving. It shuts down; restart it once the disk is fixed
+     * (it catches up from the others, or replays its own log).
+     */
+    private void onRaftFailure() {
+        leading = false;
+        System.out.println("FATAL: the catalog could not be updated; shutting this coordinator down");
+        Thread t = new Thread(this::shutdown, "CoordinatorFatalShutdown");
+        t.setDaemon(true);
+        t.start();
     }
 
     /** Every node the catalog knows, as DOWN until it registers with this coordinator. */
@@ -290,6 +318,8 @@ public class CoordinatorServer {
 
     /** Stops the replicated log first (it writes to the catalog), then closes storage. */
     private void closeCatalog() {
+        leading = false;
+        leadershipWork.shutdownNow();
         if (peerLinks != null) peerLinks.close();
         raft.close();
         raftStorage.close();
@@ -365,9 +395,9 @@ public class CoordinatorServer {
         }
     }
 
-    /** @return true if this coordinator is the leader with a fully up-to-date catalog */
+    /** @return true if this coordinator is the leader, fully set up, with an up-to-date catalog */
     public boolean isLeader() {
-        return raft.isLeaderReady();
+        return leading && raft.isLeaderReady();
     }
 
     /** Every remembered node back to DOWN-until-it-registers, and no known chunk locations. */
@@ -399,6 +429,15 @@ public class CoordinatorServer {
      * deletions for a cooldown).
      */
     private void onLeadershipChanged(boolean leader) {
+        leading = false; // at once, on the Raft thread; the rest happens in order on leadershipWork
+        try {
+            leadershipWork.execute(() -> applyLeadership(leader));
+        } catch (RejectedExecutionException ignored) {
+            // shutting down
+        }
+    }
+
+    private void applyLeadership(boolean leader) {
         // Either way, the live view of nodes and copies is dropped: kept, it would go stale while
         // another coordinator leads, and acting on stale copies could remove the wrong ones
         resetLiveView();
@@ -413,6 +452,7 @@ public class CoordinatorServer {
         lastNodesSeenProposalMs = 0;
         leaderSinceMs = System.currentTimeMillis();
         ledBefore = true;
+        leading = raft.isLeaderReady(); // still leader once set up? (a later loss queues a reset)
         System.out.println("This coordinator is now the leader" + (config.replicated() ? " (" + raftId + ")" : ""));
     }
 

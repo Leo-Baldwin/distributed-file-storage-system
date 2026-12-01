@@ -152,6 +152,13 @@ public final class RaftNode {
         // tell that apart from a brand-new member by itself, and a brand-new group must be able to
         // elect its first leader): until a leader has given it everything committed so far, it can't
         // tell whether a candidate is missing confirmed changes, so it only votes for empty logs.
+        // The state machine has applied entries but Raft's own storage is empty: Raft's directory
+        // was lost (with our term and vote), which a brand-new member can never look like. So we
+        // must not vote for non-empty logs until caught up, exactly as after a --rejoin.
+        boolean raftStorageEmpty = currentTerm == 0 && votedFor == null && log.isEmpty() && snapshotIndex == 0;
+        if (raftStorageEmpty && clusterSize > 1 && stateMachine.lastAppliedIndex() > 0 && !storage.catchingUp()) {
+            storage.setCatchingUp(true);
+        }
         catchingUp = storage.catchingUp();
 
         // The state machine may already hold some applied entries (it persists them itself), or
@@ -423,9 +430,10 @@ public final class RaftNode {
 
         long prevIndex = r.prevLogIndex();
         List<LogEntry> entries = r.entries();
-        if (prevIndex < snapshotIndex) {
-            // The start of this batch is already inside our snapshot (committed, so it matches):
-            // skip the overlap
+        if (prevIndex <= snapshotIndex) {
+            // The start of this batch is already inside our snapshot, or follows straight on from
+            // it. Everything up to the snapshot is committed, so it matches the leader's log (even
+            // if we don't know the snapshot's real term): skip the overlap
             int skip = (int) Math.min(entries.size(), snapshotIndex - prevIndex);
             entries = entries.subList(skip, entries.size());
             prevIndex = snapshotIndex;
@@ -467,7 +475,9 @@ public final class RaftNode {
             commitIndex = newCommit;
             applyCommitted();
         }
-        if (catchingUp && commitIndex >= r.leaderCommit()) {
+        // The leader's commit index counts only once it has committed an entry of its own term
+        // (its no-op): then a majority backs it, and it isn't a deposed leader that doesn't know yet
+        if (catchingUp && commitIndex >= r.leaderCommit() && termAt(commitIndex) == r.term()) {
             catchingUp = false; // we now hold everything the leader had committed
             storage.setCatchingUp(false);
         }
@@ -721,11 +731,11 @@ public final class RaftNode {
 
     private void applyCommitted() {
         while (lastApplied < commitIndex) {
-            lastApplied++;
-            LogEntry e = entryAt(lastApplied);
+            LogEntry e = entryAt(lastApplied + 1);
             if (e.command() != null) {
-                stateMachine.apply(e.index(), e.command());
+                stateMachine.apply(e.index(), e.command()); // if this throws, lastApplied hasn't moved
             }
+            lastApplied++;
             Pending p = pending.remove(e.index());
             if (p != null) {
                 p.result().complete(p.term() == e.term()); // false: another leader's entry took the slot
