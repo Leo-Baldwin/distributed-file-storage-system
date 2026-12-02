@@ -706,6 +706,18 @@ public final class MetadataStore implements AutoCloseable {
         return true;
     }
 
+    /** @return how many of the snapshots existed and were removed (their chunk lists go with them) */
+    private int forgetSnapshotsTx(List<String> ids) throws SQLException {
+        int removed = 0;
+        try (PreparedStatement ps = db.prepareStatement("DELETE FROM snapshots WHERE snapshot_id = ?")) {
+            for (String id : ids) {
+                ps.setString(1, id);
+                removed += ps.executeUpdate();
+            }
+        }
+        return removed;
+    }
+
     /** @return every snapshot, oldest first, with its chunk lists */
     public synchronized List<CatalogSnapshot.SnapshotEntry> loadSnapshots() {
         Map<String, List<String>> manifest = new HashMap<>();
@@ -817,6 +829,7 @@ public final class MetadataStore implements AutoCloseable {
                     }
                     case CatalogCommand.ImportCatalog ic -> importCatalogTx(ic.files(), ic.importedEpochMs());
                     case CatalogCommand.CommitSnapshot cs -> isValidSnapshot(cs.snapshot()) && commitSnapshotTx(cs.snapshot());
+                    case CatalogCommand.ForgetSnapshots f -> forgetSnapshotsTx(f.snapshotIds());
                 };
                 setAppliedIndexTx(index);
                 return r;

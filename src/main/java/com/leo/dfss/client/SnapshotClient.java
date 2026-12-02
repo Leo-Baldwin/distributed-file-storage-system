@@ -110,6 +110,44 @@ public final class SnapshotClient {
         }
     }
 
+    /** A forget decision: which of this key's snapshots stay and which go. */
+    public record ForgetPlan(List<Listed> keep, List<Listed> forget) {
+    }
+
+    /**
+     * Applies a retention policy to each series (same host and folder) of the snapshots this key
+     * can read, optionally only those of one host or folder. Other keys' snapshots are never
+     * touched.
+     */
+    public ForgetPlan plan(com.leo.dfss.backup.RetentionPolicy policy, String host, String path, java.time.ZoneId zone)
+            throws IOException {
+        Map<SnapshotLabel, List<Listed>> series = new java.util.LinkedHashMap<>();
+        for (Listed l : list()) {
+            if (l.label() == null) continue;
+            if (host != null && !host.equals(l.label().host())) continue;
+            if (path != null && !path.equals(l.label().path())) continue;
+            series.computeIfAbsent(l.label(), k -> new ArrayList<>()).add(l);
+        }
+        List<Listed> keep = new ArrayList<>(), forget = new ArrayList<>();
+        for (List<Listed> s : series.values()) {
+            java.util.Set<String> kept = policy.keep(s.stream()
+                    .map(l -> new com.leo.dfss.backup.RetentionPolicy.Snapshot(l.snapshotId(), l.createdEpochMs())).toList(), zone);
+            for (Listed l : s) (kept.contains(l.snapshotId()) ? keep : forget).add(l);
+        }
+        return new ForgetPlan(keep, forget);
+    }
+
+    /** Forgets snapshots (their data is freed by garbage collection). @return how many were forgotten */
+    public int forget(List<String> snapshotIds) throws IOException {
+        int n = 0;
+        for (int from = 0; from < snapshotIds.size(); from += 1_000) {
+            n += CoordinatorClient.call(config, "SNAPSHOTS_FORGET_REQUEST",
+                    new com.leo.dfss.protocol.SnapshotsForgetRequest(snapshotIds.subList(from, Math.min(snapshotIds.size(), from + 1_000))),
+                    null, "SNAPSHOTS_FORGET_RESPONSE", com.leo.dfss.protocol.SnapshotsForgetResponse.class).value().forgotten();
+        }
+        return n;
+    }
+
     /** What a restore did. */
     public record RestoreResult(int files, int directories, int symlinks, long bytes) {
     }

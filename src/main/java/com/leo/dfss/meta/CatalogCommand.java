@@ -50,6 +50,10 @@ public sealed interface CatalogCommand {
     record CommitSnapshot(CatalogSnapshot.SnapshotEntry snapshot) implements CatalogCommand {
     }
 
+    /** Snapshots are forgotten (their chunks are no longer needed by them; garbage collection frees them). */
+    record ForgetSnapshots(List<String> snapshotIds) implements CatalogCommand {
+    }
+
     /** Files merged in from a catalog backup. */
     record ImportCatalog(List<CatalogSnapshot.FileEntry> files, long importedEpochMs) implements CatalogCommand {
     }
@@ -57,7 +61,7 @@ public sealed interface CatalogCommand {
     // ------------------------------------------------------------------ encoding
 
     byte INSERT_FILE = 1, COMMIT_FILE = 2, UPSERT_NODE = 3, NODES_SEEN = 4, PUT_SETTING = 5, IMPORT_CATALOG = 6,
-            COMMIT_SNAPSHOT = 7;
+            COMMIT_SNAPSHOT = 7, FORGET_SNAPSHOTS = 8;
 
     static byte[] encode(CatalogCommand c) {
         try {
@@ -122,6 +126,11 @@ public sealed interface CatalogCommand {
                     Codec.hashes(out, s.manifestHashes());
                     Codec.hashes(out, s.dataHashes());
                 }
+                case ForgetSnapshots f -> {
+                    out.writeByte(FORGET_SNAPSHOTS);
+                    out.writeInt(f.snapshotIds().size());
+                    for (String id : f.snapshotIds()) Codec.str(out, id);
+                }
                 case ImportCatalog ic -> {
                     out.writeByte(IMPORT_CATALOG);
                     out.writeLong(ic.importedEpochMs());
@@ -171,6 +180,12 @@ public sealed interface CatalogCommand {
                     yield new NodesSeen(seen);
                 }
                 case PUT_SETTING -> new PutSetting(Codec.str(in), Codec.str(in));
+                case FORGET_SNAPSHOTS -> {
+                    int n = Codec.count(in, 4);
+                    List<String> ids = new ArrayList<>(n);
+                    for (int i = 0; i < n; i++) ids.add(Codec.str(in));
+                    yield new ForgetSnapshots(ids);
+                }
                 case COMMIT_SNAPSHOT -> new CommitSnapshot(new CatalogSnapshot.SnapshotEntry(Codec.str(in), in.getLong(),
                         Codec.str(in), Codec.str(in), in.getInt(), Codec.hashes(in), Codec.hashes(in)));
                 case IMPORT_CATALOG -> {

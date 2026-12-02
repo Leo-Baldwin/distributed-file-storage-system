@@ -163,6 +163,55 @@ class BackupRestoreTest {
     }
 
     @Test
+    void forgettingASnapshot_dropsItsUniqueChunks_andTheOthersStillRestore() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        Path src = makeTree();
+        BackupClient backup = new BackupClient(client());
+        BackupClient.Result first = backup.backup(src, "test-host");
+        Files.write(src.resolve("docs/only-in-second.bin"), random(400_000, 11));
+        BackupClient.Result second = backup.backup(src, "test-host");
+        int trackedBefore = cluster.coordinator.health().chunks();
+
+        SnapshotClient snapshots = new SnapshotClient(client());
+        assertEquals(1, snapshots.forget(List.of(first.snapshotId())));
+        assertEquals(List.of(second.snapshotId()), snapshots.list().stream().map(SnapshotClient.Listed::snapshotId).toList());
+        assertTrue(cluster.coordinator.health().chunks() < trackedBefore,
+                "chunks only the forgotten snapshot needed are no longer kept: " + trackedBefore + " -> "
+                        + cluster.coordinator.health().chunks());
+
+        Path out = tempDir.resolve("second");
+        snapshots.restore(second.snapshotId(), out, null); // shares most chunks with the forgotten one
+        assertSameTree(src, out);
+    }
+
+    @Test
+    void keepRules_applyToEachFolderSeparately_andNeverTouchAnotherKeysSnapshots() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        Path a = Files.createDirectories(tempDir.resolve("a"));
+        Path b = Files.createDirectories(tempDir.resolve("b"));
+        Files.write(a.resolve("f"), random(1000, 1));
+        Files.write(b.resolve("f"), random(1000, 2));
+        BackupClient backup = new BackupClient(client());
+        String a1 = backup.backup(a, "h").snapshotId();
+        String b1 = backup.backup(b, "h").snapshotId();
+        Thread.sleep(5);
+        String a2 = backup.backup(a, "h").snapshotId();
+        String b2 = backup.backup(b, "h").snapshotId();
+        String other = new BackupClient(cluster.client().withKeys(DataKeys.generate())).backup(a, "h").snapshotId();
+
+        SnapshotClient snapshots = new SnapshotClient(client());
+        SnapshotClient.ForgetPlan plan = snapshots.plan(new com.leo.dfss.backup.RetentionPolicy(1, 0, 0, 0, 0),
+                null, null, java.time.ZoneId.systemDefault());
+        assertEquals(java.util.Set.of(a1, b1), plan.forget().stream().map(SnapshotClient.Listed::snapshotId)
+                .collect(java.util.stream.Collectors.toSet()));
+        assertEquals(java.util.Set.of(a2, b2), plan.keep().stream().map(SnapshotClient.Listed::snapshotId)
+                .collect(java.util.stream.Collectors.toSet()));
+        snapshots.forget(plan.forget().stream().map(SnapshotClient.Listed::snapshotId).toList());
+        List<String> left = cluster.coordinator.snapshots().stream().map(s -> s.snapshotId()).toList();
+        assertTrue(left.containsAll(List.of(a2, b2, other)) && left.size() == 3, left.toString());
+    }
+
+    @Test
     void restore_refusesANonEmptyTarget() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
         BackupClient.Result r = new BackupClient(client()).backup(makeTree(), "test-host");

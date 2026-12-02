@@ -16,6 +16,7 @@ import com.leo.dfss.client.StatusClient;
 import com.leo.dfss.protocol.StatusResponse;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
 
@@ -41,6 +42,7 @@ import java.util.concurrent.Callable;
                 Dfs.Snapshots.class,
                 Dfs.Ls.class,
                 Dfs.Restore.class,
+                Dfs.Forget.class,
                 CommandLine.HelpCommand.class
         })
 public final class Dfs {
@@ -562,6 +564,47 @@ public final class Dfs {
             com.leo.dfss.client.SnapshotClient.RestoreResult r = client.restore(client.resolve(snapshot), target, path);
             System.err.printf("Restored %d file(s) (%,d bytes), %d folder(s), %d link(s) into %s%n",
                     r.files(), r.bytes(), r.directories(), r.symlinks(), target);
+            return 0;
+        }
+    }
+
+    @Command(name = "forget", mixinStandardHelpOptions = true,
+            description = "Forget snapshots: by ID, or by keep rules applied to each host and folder's series. "
+                    + "Space is freed afterwards by garbage collection.")
+    static final class Forget extends SnapshotCommand implements Callable<Integer> {
+
+        @Parameters(arity = "0..*", paramLabel = "SNAPSHOT", description = "Snapshots to forget (IDs or their first characters).")
+        List<String> snapshots = new ArrayList<>();
+
+        @Option(names = "--keep-last", description = "Keep the newest N.") int last;
+        @Option(names = "--keep-daily", description = "Keep the newest of each of the last N days.") int daily;
+        @Option(names = "--keep-weekly", description = "Keep the newest of each of the last N weeks.") int weekly;
+        @Option(names = "--keep-monthly", description = "Keep the newest of each of the last N months.") int monthly;
+        @Option(names = "--keep-yearly", description = "Keep the newest of each of the last N years.") int yearly;
+        @Option(names = "--host", description = "Only this host's snapshots.") String host;
+        @Option(names = "--path", description = "Only snapshots of this folder.") String path;
+        @Option(names = "--dry-run", description = "Show what would be forgotten, without forgetting.") boolean dryRun;
+
+        @Override
+        public Integer call() throws Exception {
+            com.leo.dfss.client.SnapshotClient client = new com.leo.dfss.client.SnapshotClient(keyedConfig());
+            com.leo.dfss.backup.RetentionPolicy policy = new com.leo.dfss.backup.RetentionPolicy(last, daily, weekly, monthly, yearly);
+            List<String> ids = new ArrayList<>();
+            if (!snapshots.isEmpty()) {
+                if (!policy.isEmpty()) throw new IllegalArgumentException("Give snapshot IDs or keep rules, not both");
+                for (String s : snapshots) ids.add(client.resolve(s));
+            } else {
+                if (policy.isEmpty()) {
+                    throw new IllegalArgumentException("Nothing to do: give snapshot IDs or at least one --keep-... rule");
+                }
+                com.leo.dfss.client.SnapshotClient.ForgetPlan plan = client.plan(policy, host, path, java.time.ZoneId.systemDefault());
+                for (com.leo.dfss.client.SnapshotClient.Listed l : plan.forget()) ids.add(l.snapshotId());
+                System.err.println("Keeping " + plan.keep().size() + " snapshot(s), forgetting " + plan.forget().size());
+            }
+            for (String id : ids) System.out.println((dryRun ? "would forget " : "forget ") + id);
+            if (!dryRun && !ids.isEmpty()) {
+                System.err.println("Forgot " + client.forget(ids) + " snapshot(s); run 'dfs gc' to free their space");
+            }
             return 0;
         }
     }

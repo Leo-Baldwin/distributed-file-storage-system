@@ -102,6 +102,7 @@ public class CoordinatorConnection extends Thread {
                         case "SNAPSHOTS_LIST_REQUEST" -> handleSnapshotsList(writer);
                         case "SNAPSHOT_GET_REQUEST" -> handleSnapshotGet(header, writer);
                         case "CHUNK_LOCATIONS_REQUEST" -> handleChunkLocations(received.getBody(), writer);
+                        case "SNAPSHOTS_FORGET_REQUEST" -> handleSnapshotsForget(header, writer);
                         case "QUIT" -> {
                             writer.send(new Message("GOODBYE", "Closing connection"), null);
                             running = false;
@@ -135,7 +136,14 @@ public class CoordinatorConnection extends Thread {
     private static final java.util.Set<String> LEADER_ONLY = java.util.Set.of("FILES_INIT_REQUEST", "FILES_COMMIT",
             "FILES_GET_REQUEST", "NODE_REGISTER", "NODE_HEARTBEAT", "NODE_CHUNKS_ADDED", "NODE_CHUNKS_REMOVED",
             "STATUS_REQUEST", "CHUNKS_PRESENT_REQUEST", "UPLOAD_TARGETS_REQUEST", "SNAPSHOT_COMMIT",
-            "SNAPSHOTS_LIST_REQUEST", "SNAPSHOT_GET_REQUEST", "CHUNK_LOCATIONS_REQUEST");
+            "SNAPSHOTS_LIST_REQUEST", "SNAPSHOT_GET_REQUEST", "CHUNK_LOCATIONS_REQUEST", "SNAPSHOTS_FORGET_REQUEST");
+
+    private void handleSnapshotsForget(Message header, TcpMessageWriter writer) throws IOException {
+        com.leo.dfss.protocol.SnapshotsForgetRequest req = parse(header, com.leo.dfss.protocol.SnapshotsForgetRequest.class);
+        int n = coordinator.forgetSnapshots(req.snapshotIds() == null ? List.of() : req.snapshotIds());
+        writer.send(new Message("SNAPSHOTS_FORGET_RESPONSE",
+                gson.toJson(new com.leo.dfss.protocol.SnapshotsForgetResponse(n))), null);
+    }
 
     /** Most hashes in one presence or location lookup (keeps both directions well under the size limit). */
     static final int MAX_HASHES_PER_LOOKUP = 100_000;

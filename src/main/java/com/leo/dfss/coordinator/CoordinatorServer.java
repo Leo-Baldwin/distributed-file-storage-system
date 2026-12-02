@@ -479,6 +479,8 @@ public class CoordinatorServer {
             catalogBackup.markDirty();
         } else if (command instanceof CatalogCommand.ImportCatalog && result instanceof Integer n && n > 0) {
             reloadCatalog();
+        } else if (command instanceof CatalogCommand.ForgetSnapshots && result instanceof Integer n && n > 0) {
+            refreshRequiredCopies(); // chunks only the forgotten snapshots needed stop being required
         } else if (command instanceof CatalogCommand.CommitSnapshot cs && Boolean.TRUE.equals(result)) {
             // The repair loop keeps every chunk a snapshot needs at its copy count
             for (List<String> list : List.of(cs.snapshot().manifestHashes(), cs.snapshot().dataHashes())) {
@@ -1143,6 +1145,34 @@ public class CoordinatorServer {
 
     public Optional<com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry> getSnapshot(String snapshotId) {
         return store.getSnapshot(snapshotId);
+    }
+
+    /**
+     * Forgets snapshots. Their chunks stay on the nodes until garbage collection finds that
+     * nothing needs them.
+     *
+     * @return how many were forgotten
+     */
+    public int forgetSnapshots(List<String> snapshotIds) {
+        if (snapshotIds.isEmpty() || snapshotIds.size() > 10_000
+                || !snapshotIds.stream().allMatch(id -> id != null && id.matches("[0-9a-f-]{36}"))) {
+            throw new IllegalArgumentException("expected 1 to 10000 snapshot IDs");
+        }
+        Object r = propose(new CatalogCommand.ForgetSnapshots(List.copyOf(snapshotIds)));
+        int n = r instanceof Integer i ? i : 0;
+        if (n > 0) catalogBackup.markDirty();
+        return n;
+    }
+
+    /**
+     * Recomputes every chunk's required copy count from the catalog, in place: entries are
+     * replaced or removed, never all cleared at once, so the repair loop never sees an empty list.
+     */
+    private void refreshRequiredCopies() {
+        Map<String, Integer> fresh = store.loadRequiredCopies();
+        for (String h : catalogBackup.currentChunks()) fresh.merge(h, CatalogBackup.COPIES, Math::max);
+        requiredCopies.keySet().retainAll(fresh.keySet());
+        requiredCopies.putAll(fresh);
     }
 
     /** Merges snapshots from a catalog backup (each validated; existing ones left alone). @return added */
