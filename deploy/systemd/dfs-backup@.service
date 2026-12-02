@@ -1,0 +1,20 @@
+# Backs up one folder to the cluster. The instance name is the folder, systemd-escaped:
+#   systemctl enable --now dfs-backup@$(systemd-escape --path /home/leo/projects).timer
+# Settings (coordinators, token, key file, passphrase file) come from /etc/dfs/backup.env:
+#   DFS_COORDINATOR=host-a:9000,host-b:9000,host-c:9000
+#   DFS_CLUSTER_TOKEN_FILE=/etc/dfs/cluster.token
+#   DFS_KEY_FILE=/etc/dfs/key
+#   DFS_PASSPHRASE_FILE=/etc/dfs/passphrase      (chmod 600, owned by the backup user)
+[Unit]
+Description=DFS backup of %I
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/dfs/backup.env
+ExecStart=/usr/bin/java -jar /opt/dfs/dfs.jar backup %I
+# Then thin out old snapshots of this folder (the space is freed by the weekly dfs-gc timer)
+ExecStartPost=/usr/bin/java -jar /opt/dfs/dfs.jar forget --path %I --keep-daily 7 --keep-weekly 4 --keep-monthly 6
+Nice=10
+IOSchedulingClass=idle

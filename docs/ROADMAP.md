@@ -24,7 +24,7 @@ The dissertation version is preserved at the tag [`v1.0-dissertation`](https://g
 | 3 | Replication engine and erasure coding | ✅ Done |
 | 4 | Encryption and access control | ✅ Done |
 | 5 | Decentralised coordinator (recovery, then Raft) | ✅ Manual recovery (with Phase 4); automatic failover on a from-scratch Raft |
-| 6 | Backup workflow | Planned |
+| 6 | Backup workflow | ✅ Snapshots with content-defined chunking, restore, retention, garbage collection, check, systemd units ([guide](BACKUPS.md)) |
 | 7 | Deployment and joining new hosts | Planned |
 | 8 | Dashboard and demo | Planned |
 | 9 | Optional: distributed processing, S3 API | Optional |
@@ -84,7 +84,7 @@ This builds on the dissertation's replication: writes go to several copies, hear
   - `dfs forget --keep-daily 7 --keep-weekly 4 --keep-monthly 6`
   - `dfs gc`
   - `dfs check`
-- Downloads use several copies in parallel, for large files.
+- Not yet: downloads using several copies in parallel, for large files (moved to later).
 - Scheduled backups through systemd timers.
 - **Whole-host recovery guide:** if a machine is destroyed, install `dfs`, join the cluster with the key, and restore its last snapshot.
 

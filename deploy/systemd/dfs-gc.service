@@ -1,0 +1,13 @@
+# Frees chunks that no file, snapshot or catalog backup needs any more. Safe to run any time:
+# it never touches anything written, used or announced within the grace period (6 hours).
+[Unit]
+Description=DFS garbage collection
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/dfs/backup.env
+ExecStart=/usr/bin/java -jar /opt/dfs/dfs.jar gc
+# Exit code 3 means "declined for now" (e.g. just after a coordinator change): not a failure
+SuccessExitStatus=3

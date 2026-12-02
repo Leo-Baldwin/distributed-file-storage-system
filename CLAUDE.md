@@ -79,6 +79,17 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
 - **Integration tests use `TestCluster`** (`src/test/.../integration/`). It starts a coordinator and N nodes in-process on port 0, each node with its own failure domain and fast heartbeats, and waits for registration. It also supports `addNode` and `restartCoordinator`. Don't use fixed ports or `Thread.sleep` to wait for startup.
 - **Check that a test can actually fail.** For an important fix, remove it temporarily and confirm a test goes red. Phase 2 had three tests that couldn't fail until this was done.
 - **Listen with `transport/VerifiedListener`, never a bare `new ServerSocket(port)`** (servers and test fixtures alike). On macOS another program can listen on `127.0.0.1:P` while we listen on all addresses at P. The OS allows it and even hands P out for port 0, and local connections then silently reach that program. Local developer tools on Leo's Mac do this, which caused the long-standing "no WELCOME / Read timed out" test hangs. `VerifiedListener` connects to itself after binding: for port 0 it picks another port, and for a fixed port it refuses to start. Clients use `Handshake.client(socket, …)`, which waits at most 10 s for a greeting and says why if none comes. To reproduce, trap thousands of ports with localhost-only listeners in a helper process. Linux (CI) forbids the overlap, so it never showed there.
+- **Backups (Phase 6):** client side is in `client/BackupClient` and `SnapshotClient`, with `backup/SnapshotManifest` and `backup/RetentionPolicy`. Chunking is `common/ContentChunker` (FastCDC, seeded from the data key; its known-answer test must never change). Snapshot records are a replicated catalog command (`CommitSnapshot` / `ForgetSnapshots`), and their chunks count as required copies. Backups are always encrypted.
+- **Garbage collection rules are safety-critical** (`CoordinatorServer.collectGarbage`). Keep all of them:
+  - keep every chunk of committed files, snapshots, required copies and catalog backups nodes still point to
+  - only collect chunks known for longer than `gcGraceMs`
+  - honour claims from `CHUNKS_PRESENT`
+  - doomed chunks are absent to commits and presence checks
+  - `GC_DELETE` carries `minAgeMs`, which the node checks against file mtime; a de-duplicated re-upload touches the file
+  - undelivered GC deletes expire in `RepairPlanner.drainTasks`
+  - refuse without a complete view or within one grace period of becoming leader
+
+  Mutation-check any change against `GarbageCollectionTest`.
 - **Capturing stdout in tests:** in-process nodes print from their own threads, so capture by thread (see `DfsCliTest.captureStdout`), not with a bare `System.setOut`.
 - **Every phase gets an independent review** (a fresh agent reading the phase's commits) before the phase is called done; fix its findings in follow-up commits. It found a real durability bug in Phase 2.
 - Keep the existing code style: Javadoc on public classes and methods, comments that explain *why*.

@@ -132,6 +132,12 @@ public final class Dfs {
                         + "it won't vote until the leader has caught it up.")
         boolean rejoin;
 
+        @Option(names = "--gc-grace-seconds",
+                description = "Garbage collection only frees chunks nothing has needed or touched for this long "
+                        + "(env DFS_GC_GRACE_SECONDS, default ${DEFAULT-VALUE}: 6 hours).",
+                defaultValue = "${env:DFS_GC_GRACE_SECONDS:-21600}")
+        long gcGraceSeconds;
+
         @Option(names = "--lost-after-minutes",
                 description = "How long a node may be down before its copies are recreated elsewhere "
                         + "(env DFS_LOST_AFTER_MINUTES, default ${DEFAULT-VALUE}).",
@@ -146,7 +152,8 @@ public final class Dfs {
                     lostAfterMinutes * 60_000,
                     CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS,
                     CoordinatorConfig.DEFAULT_TASK_TTL_MS,
-                    serverToken(clusterTokenFile, insecure), catalogIntervalSeconds * 1000, recoverCatalog);
+                    serverToken(clusterTokenFile, insecure), catalogIntervalSeconds * 1000, recoverCatalog)
+                    .withGcGrace(gcGraceSeconds * 1000);
             if (coordinators != null && !coordinators.isBlank()) {
                 if (advertise == null || advertise.isBlank()) {
                     throw new CommandLine.ParameterException(new CommandLine(this),
