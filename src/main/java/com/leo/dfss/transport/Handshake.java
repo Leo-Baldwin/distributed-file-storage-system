@@ -63,8 +63,11 @@ public final class Handshake {
     private static final int MAX_PREAUTH_HEADER_BYTES = 1024;
     static final int MAX_PENDING_HANDSHAKES = 64;
 
-    // Unauthenticated connections currently in the handshake, across this whole process
-    private static final java.util.concurrent.Semaphore PENDING = new java.util.concurrent.Semaphore(MAX_PENDING_HANDSHAKES);
+    static final int MAX_PENDING_PER_HOST = 8;
+    // Unauthenticated connections currently in the handshake, per address and across this process
+    private static final PreAuthSlots PENDING = new PreAuthSlots(MAX_PENDING_PER_HOST, MAX_PENDING_HANDSHAKES);
+    /** The greeting's text: fixed, so it reveals nothing (it is sent before encryption starts). */
+    private static final String GREETING = "dfs";
     // Closes sockets that don't finish the handshake in time, however slowly they trickle bytes
     private static final java.util.concurrent.ScheduledExecutorService DEADLINES =
             java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
@@ -86,12 +89,13 @@ public final class Handshake {
         String serverChallenge = token == null ? null : randomHex();
         java.security.KeyPair ephemeral = token == null ? null : KeyExchange.generate();
         String serverEphemeral = ephemeral == null ? null : KeyExchange.encode(ephemeral.getPublic());
-        writer.send(new Message("WELCOME", GSON.toJson(new Welcome(welcomeText, serverChallenge, serverEphemeral))), null);
+        writer.send(new Message("WELCOME", GSON.toJson(new Welcome(GREETING, serverChallenge, serverEphemeral))), null);
         if (token == null) {
             return true;
         }
 
-        if (!PENDING.tryAcquire()) {
+        java.net.InetAddress from = socket.getInetAddress();
+        if (!PENDING.tryAcquire(from)) {
             log(socket, "too many connections authenticating");
             writer.send(new Message("ERROR", "Too many connections are authenticating; try again"), null);
             return false;
@@ -153,10 +157,11 @@ public final class Handshake {
             // Everything after this point is encrypted and authenticated, message by message
             reader.enableEncryption(sessionKey(token, shared, transcript, "c2s"));
             writer.enableEncryption(sessionKey(token, shared, transcript, "s2c"));
+            reader.setSessionBinding(binding(transcript));
             return true;
         } finally {
             deadline.cancel(false);
-            PENDING.release();
+            PENDING.release(from);
         }
     }
 
@@ -192,7 +197,8 @@ public final class Handshake {
     }
 
     public static void client(TcpMessageReader reader, TcpMessageWriter writer, ClusterToken token) throws IOException {
-        ReceivedMessage msg = reader.read();
+        // Until the server has proved itself, accept only small messages (it could be anyone)
+        ReceivedMessage msg = reader.read(MAX_PREAUTH_HEADER_BYTES, 0);
         if (msg == null) {
             throw new IOException("Peer closed the connection before sending WELCOME");
         }
@@ -228,7 +234,7 @@ public final class Handshake {
         writer.send(new Message("AUTH", GSON.toJson(new Auth(clientChallenge, clientEphemeral,
                 HexFormat.of().formatHex(proof(token, "client", transcript))))), null);
 
-        ReceivedMessage reply = reader.read();
+        ReceivedMessage reply = reader.read(MAX_PREAUTH_HEADER_BYTES, 0);
         if (reply == null) {
             throw new IOException("Peer closed the connection during authentication");
         }
@@ -248,10 +254,20 @@ public final class Handshake {
         }
         writer.enableEncryption(sessionKey(token, shared, transcript, "c2s"));
         reader.enableEncryption(sessionKey(token, shared, transcript, "s2c"));
+        reader.setSessionBinding(binding(transcript));
     }
 
     private static void log(Socket socket, String reason) {
         System.out.println("Handshake with " + socket.getRemoteSocketAddress() + " failed: " + reason);
+    }
+
+    private static byte[] binding(String transcript) {
+        try {
+            return java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(("dfs-binding-v1|" + transcript).getBytes(StandardCharsets.US_ASCII));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** Everything both proofs and the session keys are bound to. */

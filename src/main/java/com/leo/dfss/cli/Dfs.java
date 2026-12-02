@@ -125,6 +125,12 @@ public final class Dfs {
                 defaultValue = "${env:DFS_COORDINATORS}")
         String coordinators;
 
+        @Option(names = "--coordinator-key-file",
+                description = "With --coordinators: the coordinators' own key (make it like a cluster token; copy it "
+                        + "to coordinator machines only). Env DFS_COORDINATOR_KEY_FILE.",
+                defaultValue = "${env:DFS_COORDINATOR_KEY_FILE}")
+        Path coordinatorKeyFile;
+
         @Option(names = "--advertise", paramLabel = "HOST:PORT",
                 description = "This coordinator's address as listed in --coordinators (env DFS_ADVERTISE).",
                 defaultValue = "${env:DFS_ADVERTISE}")
@@ -166,6 +172,9 @@ public final class Dfs {
                 try {
                     config = config.withCluster(com.leo.dfss.config.HostPort.parse(advertise), coordinatorList(coordinators))
                             .withRejoin(rejoin);
+                    if (coordinatorKeyFile != null) {
+                        config = config.withCoordinatorKey(com.leo.dfss.crypto.ClusterToken.load(coordinatorKeyFile));
+                    }
                 } catch (IllegalArgumentException e) {
                     throw new CommandLine.ParameterException(new CommandLine(this), e.getMessage());
                 }

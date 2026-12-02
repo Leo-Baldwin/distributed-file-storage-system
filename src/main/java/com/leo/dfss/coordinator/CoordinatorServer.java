@@ -185,9 +185,13 @@ public class CoordinatorServer {
         }
         if (config.replicated()) {
             // Members are known by their addresses, so "the leader is X" is directly usable
+            if (config.clusterToken() != null && config.coordinatorKey() == null) {
+                throw new IllegalArgumentException("Several coordinators need a coordinator key (--coordinator-key-file), "
+                        + "so machines holding only the cluster token can't send coordinator-to-coordinator messages");
+            }
             this.raftId = config.advertise().toString();
             this.peerLinks = new PeerLinks(config.members().stream().filter(m -> !m.equals(config.advertise())).toList(),
-                    config.clusterToken());
+                    config.clusterToken(), config.coordinatorKey());
             this.raft = new RaftDriver(raftId, config.members().stream().map(Object::toString).toList(), raftStorage,
                     catalog, RAFT_SETTINGS, RAFT_TICK_MS, peerLinks, this::onLeadershipChanged, this::onRaftFailure);
         } else {

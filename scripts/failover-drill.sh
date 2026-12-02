@@ -12,11 +12,13 @@ echo "drill dir: $D"
 DFS() { java -jar "$JAR" "$@"; }
 MEMBERS=127.0.0.1:19001,127.0.0.1:19002,127.0.0.1:19003
 DFS cluster-token --out $D/token >/dev/null 2>&1
+DFS cluster-token --out $D/coordinator.key >/dev/null 2>&1   # only coordinators hold this
 printf 'drill passphrase for testing only\n' > $D/pass; chmod 600 $D/pass
 DFS init --key-file $D/key --passphrase-file $D/pass > /dev/null 2>&1
 COMMON="--cluster-token-file $D/token --key-file $D/key --passphrase-file $D/pass --coordinator $MEMBERS"
 declare -a CPID
 start_coord() { local i=$1; java -jar "$JAR" coordinator --port 1900$i --data-dir $D/c$i --cluster-token-file $D/token \
+    --coordinator-key-file $D/coordinator.key \
     --coordinators $MEMBERS --advertise 127.0.0.1:1900$i >> $D/c$i.log 2>&1 & CPID[$i]=$!; }
 for i in 1 2 3; do start_coord $i; done
 for i in 1 2 3; do java -jar "$JAR" node --port 1910$i --data-dir $D/n$i --coordinator $MEMBERS \

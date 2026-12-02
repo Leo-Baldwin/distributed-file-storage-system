@@ -34,9 +34,9 @@ final class PeerLinks implements RaftDriver.Transport, AutoCloseable {
 
     private final Map<String, Link> links = new HashMap<>();
 
-    PeerLinks(List<HostPort> peers, ClusterToken token) {
+    PeerLinks(List<HostPort> peers, ClusterToken token, ClusterToken coordinatorKey) {
         for (HostPort p : peers) {
-            Link link = new Link(p, token);
+            Link link = new Link(p, token, coordinatorKey);
             links.put(p.toString(), link);
             link.start();
         }
@@ -55,17 +55,25 @@ final class PeerLinks implements RaftDriver.Transport, AutoCloseable {
         for (Link l : links.values()) l.shutdown();
     }
 
+    /** Proof that the sender holds the coordinator key, valid only on the connection it is bound to. */
+    static String raftPeerProof(ClusterToken coordinatorKey, byte[] sessionBinding) {
+        return java.util.HexFormat.of().formatHex(coordinatorKey.mac(("dfs-raft-peer-v1|"
+                + java.util.HexFormat.of().formatHex(sessionBinding)).getBytes(java.nio.charset.StandardCharsets.US_ASCII)));
+    }
+
     private static final class Link extends Thread {
         private final HostPort peer;
         private final ClusterToken token;
+        private final ClusterToken coordinatorKey;
         final BlockingQueue<RaftMessage> queue = new ArrayBlockingQueue<>(QUEUE_CAPACITY);
         private volatile boolean running = true;
         private volatile Socket socket;
 
-        Link(HostPort peer, ClusterToken token) {
+        Link(HostPort peer, ClusterToken token, ClusterToken coordinatorKey) {
             super("RaftLink-" + peer);
             this.peer = peer;
             this.token = token;
+            this.coordinatorKey = coordinatorKey;
             setDaemon(true);
         }
 
@@ -79,6 +87,10 @@ final class PeerLinks implements RaftDriver.Transport, AutoCloseable {
                     TcpMessageReader reader = new TcpMessageReader(s.getInputStream());
                     TcpMessageWriter writer = new TcpMessageWriter(s.getOutputStream());
                     Handshake.client(s, reader, writer, token);
+                    if (coordinatorKey != null) {
+                        // Prove this link is a coordinator's, bound to this very connection
+                        writer.send(new Message("RAFT_HELLO", raftPeerProof(coordinatorKey, reader.sessionBinding())), null);
+                    }
                     backoff = 50;
                     while (running) {
                         RaftMessage m = queue.poll(1, TimeUnit.SECONDS);

@@ -29,7 +29,19 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
                                 long lostAfterMs, long repairIntervalMs, long taskTtlMs,
                                 com.leo.dfss.crypto.ClusterToken clusterToken,
                                 long catalogIntervalMs, boolean recoverCatalog,
-                                HostPort advertise, java.util.List<HostPort> members, boolean rejoin, long gcGraceMs) {
+                                HostPort advertise, java.util.List<HostPort> members, boolean rejoin, long gcGraceMs,
+                                com.leo.dfss.crypto.ClusterToken coordinatorKey) {
+
+    /**
+     * Returns a copy with the coordinators' own key: only connections proving they hold it may send
+     * coordinator-to-coordinator (Raft) messages, so a node or client holding just the cluster token
+     * can't tamper with the replicated catalog. Required when there are several coordinators.
+     */
+    public CoordinatorConfig withCoordinatorKey(com.leo.dfss.crypto.ClusterToken key) {
+        return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
+                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog,
+                advertise, members, rejoin, gcGraceMs, key);
+    }
 
     /** Garbage collection only removes chunks nothing has needed or touched for this long. */
     public static final long DEFAULT_GC_GRACE_MS = 6 * 60 * 60_000L;
@@ -39,14 +51,14 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
                              com.leo.dfss.crypto.ClusterToken clusterToken, long catalogIntervalMs,
                              boolean recoverCatalog, HostPort advertise, java.util.List<HostPort> members, boolean rejoin) {
         this(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs, lostAfterMs, repairIntervalMs,
-                taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog, advertise, members, rejoin, DEFAULT_GC_GRACE_MS);
+                taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog, advertise, members, rejoin, DEFAULT_GC_GRACE_MS, null);
     }
 
     /** Returns a copy with a different garbage collection grace period (tests use a short one). */
     public CoordinatorConfig withGcGrace(long ms) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
                 lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog,
-                advertise, members, rejoin, ms);
+                advertise, members, rejoin, ms, coordinatorKey);
     }
 
     public CoordinatorConfig(int port, Path dataDir, int replicationFactor, long heartbeatTimeoutMs,
@@ -65,7 +77,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
     public CoordinatorConfig withRejoin(boolean rejoin) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
                 lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog,
-                advertise, members, rejoin, gcGraceMs);
+                advertise, members, rejoin, gcGraceMs, coordinatorKey);
     }
 
     public CoordinatorConfig(int port, Path dataDir, int replicationFactor, long heartbeatTimeoutMs,
@@ -85,7 +97,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
     public CoordinatorConfig withCluster(HostPort advertise, java.util.List<HostPort> members) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
                 lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, catalogIntervalMs, recoverCatalog,
-                advertise, members, rejoin, gcGraceMs);
+                advertise, members, rejoin, gcGraceMs, coordinatorKey);
     }
 
     /** @return true if this coordinator is one of several (else it works alone) */
@@ -104,7 +116,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
 
     public CoordinatorConfig withCatalog(long intervalMs, boolean recover) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
-                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, intervalMs, recover, advertise, members, rejoin, gcGraceMs);
+                lostAfterMs, repairIntervalMs, taskTtlMs, clusterToken, intervalMs, recover, advertise, members, rejoin, gcGraceMs, coordinatorKey);
     }
 
     /** Without authentication. */
@@ -116,7 +128,7 @@ public record CoordinatorConfig(int port, Path dataDir, int replicationFactor,
 
     public CoordinatorConfig withClusterToken(com.leo.dfss.crypto.ClusterToken token) {
         return new CoordinatorConfig(port, dataDir, replicationFactor, heartbeatTimeoutMs, sweepIntervalMs,
-                lostAfterMs, repairIntervalMs, taskTtlMs, token, catalogIntervalMs, recoverCatalog, advertise, members, rejoin, gcGraceMs);
+                lostAfterMs, repairIntervalMs, taskTtlMs, token, catalogIntervalMs, recoverCatalog, advertise, members, rejoin, gcGraceMs, coordinatorKey);
     }
 
     public static final int DEFAULT_PORT = 9000;

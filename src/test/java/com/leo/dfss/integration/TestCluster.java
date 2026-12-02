@@ -31,6 +31,8 @@ final class TestCluster implements AutoCloseable {
 
     // Every test cluster is authenticated, so the whole suite exercises the handshake
     final com.leo.dfss.crypto.ClusterToken token = com.leo.dfss.crypto.ClusterToken.generate();
+    // Only coordinators hold this: it's needed to send coordinator-to-coordinator (Raft) messages
+    final com.leo.dfss.crypto.ClusterToken coordinatorKey = com.leo.dfss.crypto.ClusterToken.generate();
     Path tokenFile;
     /** The coordinator (with several: the leader when the cluster started; see {@link #leader()}). */
     CoordinatorServer coordinator;
@@ -98,7 +100,8 @@ final class TestCluster implements AutoCloseable {
         HostPort me = coordinatorAddresses.get(i);
         CoordinatorConfig config = new CoordinatorConfig(me.port(), baseDir.resolve("coordinator-" + (i + 1)),
                 CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500, token)
-                .withCluster(me, coordinatorAddresses).withRejoin(rejoin).withGcGrace(GC_GRACE_MS);
+                .withCluster(me, coordinatorAddresses).withRejoin(rejoin).withGcGrace(GC_GRACE_MS)
+                .withCoordinatorKey(coordinatorKey);
         CoordinatorServer c = new CoordinatorServer(config);
         startDaemon("IT-Coordinator-" + (i + 1), c::start);
         c.awaitReady(5, TimeUnit.SECONDS);

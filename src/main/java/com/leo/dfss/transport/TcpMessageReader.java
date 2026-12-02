@@ -42,6 +42,19 @@ public class TcpMessageReader {
     }
 
     private FrameCipher cipher; // null until the handshake has agreed this direction's key
+    private byte[] sessionBinding; // a hash of the handshake transcript: unique to this connection
+
+    /**
+     * @return a value unique to this authenticated connection (a hash of everything both ends
+     * agreed in the handshake), for binding further proofs to it; null before the handshake
+     */
+    public byte[] sessionBinding() {
+        return sessionBinding == null ? null : sessionBinding.clone();
+    }
+
+    void setSessionBinding(byte[] binding) {
+        this.sessionBinding = binding;
+    }
 
     /**
      * From now on every message must be one sealed block, encrypted and authenticated with this

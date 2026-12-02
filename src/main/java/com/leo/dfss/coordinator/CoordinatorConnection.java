@@ -68,8 +68,26 @@ public class CoordinatorConnection extends Thread {
                     continue;
                 }
 
+                if ("RAFT_HELLO".equals(header.getType())) {
+                    com.leo.dfss.crypto.ClusterToken key = coordinator.getConfig().coordinatorKey();
+                    byte[] binding = reader.sessionBinding();
+                    if (key == null || binding == null || header.getData() == null || !java.security.MessageDigest.isEqual(
+                            header.getData().getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                            PeerLinks.raftPeerProof(key, binding).getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
+                        System.out.println("[" + connectionId + "] Refused a coordinator link: wrong coordinator key");
+                        break; // closes the connection
+                    }
+                    raftPeer = true;
+                    continue;
+                }
                 if ("RAFT".equals(header.getType())) {
-                    // From another coordinator; one-way (its replies come on our link to it)
+                    // Only from another coordinator (it proved the coordinator key on this connection)
+                    if (!raftPeer && coordinator.getConfig().clusterToken() != null) {
+                        System.out.println("[" + connectionId + "] Refused a Raft message from a connection that "
+                                + "hasn't proved the coordinator key");
+                        break; // closes the connection
+                    }
+                    // One-way (its replies come on our link to it)
                     try {
                         coordinator.receiveRaft(received.getBody() == null ? new byte[0] : received.getBody());
                     } catch (IllegalArgumentException e) {
@@ -276,6 +294,9 @@ public class CoordinatorConnection extends Thread {
         String hint = coordinator.leaderHint();
         return new Message("NOT_LEADER", hint == null ? "" : hint);
     }
+
+    // This connection proved the coordinator key (RAFT_HELLO): it may send Raft messages
+    private boolean raftPeer;
 
     /** Parses the JSON payload of a message, rejecting a missing payload. */
     private static <T> T parse(Message header, Class<T> type) {
