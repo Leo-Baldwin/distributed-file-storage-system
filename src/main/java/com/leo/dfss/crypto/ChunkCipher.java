@@ -109,6 +109,40 @@ public final class ChunkCipher {
         }
     }
 
+    /**
+     * Authenticates a backup snapshot's record: its ID, time, (encrypted) label, copy count and
+     * the exact ordered chunks of its encrypted manifest. Checked before the manifest is used, so
+     * the coordinator can't attach another snapshot's manifest or swap labels. (The manifest
+     * itself then lists every file's chunks, and each chunk is verified by its hash.)
+     *
+     * @return the tag as hex
+     */
+    public String snapshotMac(String snapshotId, long createdEpochMs, String label, int copies,
+                              java.util.List<String> manifestHashes) {
+        StringBuilder m = new StringBuilder("dfs-snapshot-v1\n")
+                .append(snapshotId).append('\n').append(createdEpochMs).append('\n')
+                .append(label).append('\n').append(copies).append('\n');
+        for (String h : manifestHashes) {
+            m.append(h).append(',');
+        }
+        try {
+            return java.util.HexFormat.of().formatHex(Hkdf.hmac(keys.manifestKey(), m.toString().getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** Constant-time check of a snapshot tag. */
+    public boolean verifySnapshot(String expectedHex, String snapshotId, long createdEpochMs, String label, int copies,
+                                  java.util.List<String> manifestHashes) {
+        if (expectedHex == null) {
+            return false;
+        }
+        String actual = snapshotMac(snapshotId, createdEpochMs, label, copies, manifestHashes);
+        return java.security.MessageDigest.isEqual(actual.getBytes(StandardCharsets.US_ASCII),
+                expectedHex.getBytes(StandardCharsets.US_ASCII));
+    }
+
     /** Constant-time check of a manifest tag. */
     public boolean verifyManifest(String expectedHex, String fileId, String storedName, long sizeBytes, int chunkSizeBytes,
                                   int dataShards, int parityShards, java.util.List<String> hashes) {

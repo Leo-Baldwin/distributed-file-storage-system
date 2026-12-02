@@ -228,7 +228,11 @@ final class CatalogBackup {
         if (snapshot == null || snapshot.generation() != p.generation() || snapshot.files() == null) {
             throw new IOException("catalog contents don't match their pointer");
         }
-        return coordinator.importCatalog(snapshot.files(), System.currentTimeMillis());
+        int imported = coordinator.importCatalog(snapshot.files(), System.currentTimeMillis());
+        if (snapshot.snapshots() != null) { // null in backups made before snapshots existed
+            imported += coordinator.importSnapshots(snapshot.snapshots());
+        }
+        return imported;
     }
 
     /** Takes a backup if the catalog changed and every reported backup has been merged. */
@@ -248,7 +252,8 @@ final class CatalogBackup {
         }
         lastBackupEpochMs = System.currentTimeMillis();
         try {
-            CatalogSnapshot snapshot = new CatalogSnapshot(gen, System.currentTimeMillis(), store.exportCatalog());
+            CatalogSnapshot snapshot = new CatalogSnapshot(gen, System.currentTimeMillis(), store.exportCatalog(),
+                    store.loadSnapshots());
             byte[] blob = seal(gzip(GSON.toJson(snapshot).getBytes(StandardCharsets.UTF_8)));
             if ((blob.length + PIECE_BYTES - 1) / PIECE_BYTES > CatalogPointer.MAX_CHUNKS) {
                 throw new IOException("catalog too large to back up (" + blob.length + " bytes)");

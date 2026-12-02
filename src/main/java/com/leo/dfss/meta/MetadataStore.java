@@ -148,6 +148,24 @@ public final class MetadataStore implements AutoCloseable {
                 )""");
         st.execute("CREATE INDEX IF NOT EXISTS file_shards_by_hash ON file_shards(hash)");
         st.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+        // Backup snapshots: client-encrypted label and manifest; the chunks each one needs
+        st.execute("""
+                CREATE TABLE IF NOT EXISTS snapshots (
+                    snapshot_id  TEXT PRIMARY KEY,
+                    created_ms   INTEGER NOT NULL,
+                    label        TEXT NOT NULL,
+                    manifest_mac TEXT NOT NULL,
+                    copies       INTEGER NOT NULL
+                )""");
+        st.execute("""
+                CREATE TABLE IF NOT EXISTS snapshot_chunks (
+                    snapshot_id TEXT NOT NULL REFERENCES snapshots(snapshot_id) ON DELETE CASCADE,
+                    role        INTEGER NOT NULL,
+                    idx         INTEGER NOT NULL,
+                    hash        TEXT NOT NULL,
+                    PRIMARY KEY (snapshot_id, role, idx)
+                )""");
+        st.execute("CREATE INDEX IF NOT EXISTS snapshot_chunks_by_hash ON snapshot_chunks(hash)");
         // How far through the replicated log this catalog is (one row)
         st.execute("CREATE TABLE IF NOT EXISTS raft_state (id INTEGER PRIMARY KEY CHECK (id = 1), applied_index INTEGER NOT NULL)");
         st.execute("""
@@ -377,6 +395,17 @@ public final class MetadataStore implements AutoCloseable {
                      GROUP BY fc.hash""")) {
             while (rs.next()) {
                 required.put(rs.getString(1), rs.getInt(2));
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("loadRequiredCopies", e);
+        }
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("""
+                     SELECT sc.hash, MAX(s.copies) FROM snapshot_chunks sc
+                     JOIN snapshots s ON s.snapshot_id = sc.snapshot_id
+                     GROUP BY sc.hash""")) {
+            while (rs.next()) {
+                required.merge(rs.getString(1), rs.getInt(2), Math::max);
             }
         } catch (SQLException e) {
             throw new MetadataException("loadRequiredCopies", e);
@@ -629,6 +658,102 @@ public final class MetadataStore implements AutoCloseable {
         }
     }
 
+    // ---------------------------------------------------------------- backup snapshots
+
+    /** Most chunks one snapshot may reference (its list must fit one message and one log entry). */
+    public static final int MAX_SNAPSHOT_CHUNKS = 300_000;
+
+    /** @return true if a snapshot record is well formed (checked identically everywhere it's applied) */
+    public static boolean isValidSnapshot(CatalogSnapshot.SnapshotEntry s) {
+        return s != null && s.snapshotId() != null && s.snapshotId().matches("[0-9a-f-]{36}")
+                && s.label() != null && !s.label().isBlank() && s.label().length() <= 4096
+                && s.manifestMac() != null && s.manifestMac().matches("[0-9a-f]{64}")
+                && s.copies() >= 1 && s.copies() <= 16
+                && s.manifestHashes() != null && !s.manifestHashes().isEmpty() && s.dataHashes() != null
+                && s.manifestHashes().size() + s.dataHashes().size() <= MAX_SNAPSHOT_CHUNKS
+                && s.manifestHashes().stream().allMatch(ChunkHashes::isValid)
+                && s.dataHashes().stream().allMatch(ChunkHashes::isValid);
+    }
+
+    /** @return false if a snapshot with that ID already exists (it is left alone) */
+    private boolean commitSnapshotTx(CatalogSnapshot.SnapshotEntry s) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT OR IGNORE INTO snapshots (snapshot_id, created_ms, label, manifest_mac, copies) VALUES (?, ?, ?, ?, ?)")) {
+            ps.setString(1, s.snapshotId());
+            ps.setLong(2, s.createdEpochMs());
+            ps.setString(3, s.label());
+            ps.setString(4, s.manifestMac());
+            ps.setInt(5, s.copies());
+            if (ps.executeUpdate() == 0) {
+                return false;
+            }
+        }
+        try (PreparedStatement ps = db.prepareStatement(
+                "INSERT INTO snapshot_chunks (snapshot_id, role, idx, hash) VALUES (?, ?, ?, ?)")) {
+            int role = 0;
+            for (List<String> list : List.of(s.manifestHashes(), s.dataHashes())) {
+                for (int i = 0; i < list.size(); i++) {
+                    ps.setString(1, s.snapshotId());
+                    ps.setInt(2, role);
+                    ps.setInt(3, i);
+                    ps.setString(4, list.get(i));
+                    ps.addBatch();
+                }
+                role++;
+            }
+            ps.executeBatch();
+        }
+        return true;
+    }
+
+    /** @return every snapshot, oldest first, with its chunk lists */
+    public synchronized List<CatalogSnapshot.SnapshotEntry> loadSnapshots() {
+        Map<String, List<String>> manifest = new HashMap<>();
+        Map<String, List<String>> data = new HashMap<>();
+        List<CatalogSnapshot.SnapshotEntry> out = new ArrayList<>();
+        try (Statement st = db.createStatement()) {
+            try (ResultSet rs = st.executeQuery("SELECT snapshot_id, role, hash FROM snapshot_chunks ORDER BY snapshot_id, role, idx")) {
+                while (rs.next()) {
+                    (rs.getInt(2) == 0 ? manifest : data).computeIfAbsent(rs.getString(1), k -> new ArrayList<>()).add(rs.getString(3));
+                }
+            }
+            try (ResultSet rs = st.executeQuery(
+                    "SELECT snapshot_id, created_ms, label, manifest_mac, copies FROM snapshots ORDER BY created_ms, snapshot_id")) {
+                while (rs.next()) {
+                    String id = rs.getString(1);
+                    out.add(new CatalogSnapshot.SnapshotEntry(id, rs.getLong(2), rs.getString(3), rs.getString(4),
+                            rs.getInt(5), manifest.getOrDefault(id, List.of()), data.getOrDefault(id, List.of())));
+                }
+            }
+            return out;
+        } catch (SQLException e) {
+            throw new MetadataException("loadSnapshots", e);
+        }
+    }
+
+    /** @return one snapshot with its chunk lists, if present */
+    public synchronized Optional<CatalogSnapshot.SnapshotEntry> getSnapshot(String snapshotId) {
+        try (PreparedStatement ps = db.prepareStatement(
+                "SELECT created_ms, label, manifest_mac, copies FROM snapshots WHERE snapshot_id = ?")) {
+            ps.setString(1, snapshotId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) return Optional.empty();
+                List<List<String>> lists = List.of(new ArrayList<>(), new ArrayList<>());
+                try (PreparedStatement q = db.prepareStatement(
+                        "SELECT role, hash FROM snapshot_chunks WHERE snapshot_id = ? ORDER BY role, idx")) {
+                    q.setString(1, snapshotId);
+                    try (ResultSet c = q.executeQuery()) {
+                        while (c.next()) lists.get(c.getInt(1)).add(c.getString(2));
+                    }
+                }
+                return Optional.of(new CatalogSnapshot.SnapshotEntry(snapshotId, rs.getLong(1), rs.getString(2),
+                        rs.getString(3), rs.getInt(4), lists.get(0), lists.get(1)));
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("getSnapshot", e);
+        }
+    }
+
     // ---------------------------------------------------------------- replicated log state machine
 
     /** @return the last replicated-log index applied to this catalog (0 if none) */
@@ -691,6 +816,7 @@ public final class MetadataStore implements AutoCloseable {
                         yield null;
                     }
                     case CatalogCommand.ImportCatalog ic -> importCatalogTx(ic.files(), ic.importedEpochMs());
+                    case CatalogCommand.CommitSnapshot cs -> isValidSnapshot(cs.snapshot()) && commitSnapshotTx(cs.snapshot());
                 };
                 setAppliedIndexTx(index);
                 return r;

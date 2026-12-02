@@ -479,6 +479,12 @@ public class CoordinatorServer {
             catalogBackup.markDirty();
         } else if (command instanceof CatalogCommand.ImportCatalog && result instanceof Integer n && n > 0) {
             reloadCatalog();
+        } else if (command instanceof CatalogCommand.CommitSnapshot cs && Boolean.TRUE.equals(result)) {
+            // The repair loop keeps every chunk a snapshot needs at its copy count
+            for (List<String> list : List.of(cs.snapshot().manifestHashes(), cs.snapshot().dataHashes())) {
+                for (String hash : list) requiredCopies.merge(hash, cs.snapshot().copies(), Math::max);
+            }
+            catalogBackup.markDirty();
         }
     }
 
@@ -1071,6 +1077,88 @@ public class CoordinatorServer {
             }
         }
         propose(new CatalogCommand.UpsertNode(n));
+    }
+
+    // ------------------------------------------------------------------ backup snapshots
+
+    /** @return for each hash, whether some node holds that chunk (so a backup needn't upload it) */
+    public boolean[] chunksPresent(List<String> hashes) {
+        boolean[] present = new boolean[hashes.size()];
+        for (int i = 0; i < hashes.size(); i++) {
+            present[i] = !locations.nodesFor(hashes.get(i)).isEmpty();
+        }
+        return present;
+    }
+
+    /**
+     * Where to put new chunks: one UP node per failure domain, most free space first (as for a
+     * file). A new leader still waiting for nodes asks the client to retry shortly.
+     */
+    public List<NodeInfo> uploadTargets(int copies) {
+        if (copies < 0 || copies > MAX_COPIES) {
+            throw new IllegalArgumentException("copies must be between 1 and " + MAX_COPIES + " (0 for the default)");
+        }
+        int wanted = copies == 0 ? config.replicationFactor() : copies;
+        List<NodeInfo> targets = selectPlacement(wanted);
+        if (targets.size() < wanted && awaitingNodes()) {
+            throw new RetryLaterException("The coordinator has just taken over and storage nodes are still reconnecting; try again in a moment");
+        }
+        if (targets.isEmpty()) {
+            throw new IllegalStateException("No active storage nodes available");
+        }
+        return targets;
+    }
+
+    /**
+     * Records a backup snapshot once every chunk it needs is held by some node (like a file
+     * commit, MISSING_CHUNKS means "nodes are still reporting; retry shortly"). Repeating an
+     * identical commit is answered OK.
+     */
+    public CommitOutcome commitSnapshot(com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry s) {
+        if (!MetadataStore.isValidSnapshot(s)) {
+            return new CommitOutcome("ERROR", 0, "Malformed snapshot");
+        }
+        Optional<com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry> existing = store.getSnapshot(s.snapshotId());
+        if (existing.isPresent()) {
+            return existing.get().equals(s) ? new CommitOutcome("OK", 0, "Snapshot recorded")
+                    : new CommitOutcome("ERROR", 0, "A different snapshot already has this ID");
+        }
+        List<String> all = new ArrayList<>(s.manifestHashes());
+        all.addAll(s.dataHashes());
+        int missing = locations.countUnlocated(all);
+        if (missing > 0) {
+            return new CommitOutcome("MISSING_CHUNKS", missing, missing + " chunk(s) not yet held by any node");
+        }
+        if (!Boolean.TRUE.equals(propose(new CatalogCommand.CommitSnapshot(s)))) {
+            return new CommitOutcome("ERROR", 0, "Snapshot not recorded");
+        }
+        System.out.println("Snapshot " + s.snapshotId() + " recorded (" + s.dataHashes().size() + " data chunk(s))");
+        return new CommitOutcome("OK", 0, "Snapshot recorded");
+    }
+
+    /** @return every backup snapshot, oldest first */
+    public List<com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry> snapshots() {
+        return store.loadSnapshots();
+    }
+
+    public Optional<com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry> getSnapshot(String snapshotId) {
+        return store.getSnapshot(snapshotId);
+    }
+
+    /** Merges snapshots from a catalog backup (each validated; existing ones left alone). @return added */
+    int importSnapshots(List<com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry> snapshots) {
+        int added = 0;
+        for (com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry s : snapshots) {
+            if (!MetadataStore.isValidSnapshot(s)) {
+                throw new IllegalArgumentException("catalog backup has a malformed snapshot");
+            }
+        }
+        for (com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry s : snapshots) {
+            if (store.getSnapshot(s.snapshotId()).isEmpty() && Boolean.TRUE.equals(propose(new CatalogCommand.CommitSnapshot(s)))) {
+                added++;
+            }
+        }
+        return added;
     }
 
     /** Proposes a catalog setting (catalog backup bookkeeping). */

@@ -100,6 +100,51 @@ class DfsCliTest {
      * own threads at any moment; those pass through to the real stdout instead of polluting the
      * command's output.
      */
+    @Test
+    void backupSnapshotsLsAndRestore_fromTheCommandLine() throws Exception {
+        try (TestCluster cluster = TestCluster.start(tempDir.resolve("cluster"), 2)) {
+            Path keyFile = tempDir.resolve("keys/key");
+            Path passFile = Files.writeString(tempDir.resolve("pass"), "a good long passphrase\n");
+            captureStdout(() -> assertEquals(0,
+                    Dfs.run("init", "--key-file", keyFile.toString(), "--passphrase-file", passFile.toString())));
+            String[] common = {"--coordinator", "localhost:" + cluster.coordinator.getPort(), "--cluster-token-file",
+                    cluster.tokenFile.toString(), "--key-file", keyFile.toString(), "--passphrase-file", passFile.toString()};
+            java.util.function.Function<String[], String[]> with = extra -> {
+                String[] all = new String[extra.length + common.length];
+                System.arraycopy(extra, 0, all, 0, 1); // the command first
+                System.arraycopy(common, 0, all, 1, common.length);
+                System.arraycopy(extra, 1, all, 1 + common.length, extra.length - 1);
+                return all;
+            };
+
+            Path folder = tempDir.resolve("project");
+            Files.createDirectories(folder.resolve("src"));
+            byte[] code = new byte[50_000];
+            new Random(3).nextBytes(code);
+            Files.write(folder.resolve("src/main.bin"), code);
+            Files.writeString(folder.resolve("README.md"), "# my project\n");
+
+            String id = captureStdout(() -> assertEquals(0, Dfs.run(with.apply(new String[]{"backup", "--host", "laptop",
+                    folder.toString()})))).strip();
+            assertTrue(id.matches("[0-9a-f-]{36}"), "prints only the snapshot ID: " + id);
+
+            String list = captureStdout(() -> assertEquals(0, Dfs.run(with.apply(new String[]{"snapshots"}))));
+            assertTrue(list.contains(id.substring(0, 8)) && list.contains("laptop") && list.contains(folder.toRealPath().toString()), list);
+
+            String ls = captureStdout(() -> assertEquals(0, Dfs.run(with.apply(new String[]{"ls", "latest"}))));
+            assertTrue(ls.contains("src/main.bin") && ls.contains("README.md") && ls.contains("50000"), ls);
+
+            Path target = tempDir.resolve("back");
+            assertEquals(0, Dfs.run(with.apply(new String[]{"restore", id.substring(0, 6), "--target", target.toString()})));
+            assertArrayEquals(code, Files.readAllBytes(target.resolve("src/main.bin")));
+
+            assertNotEquals(0, Dfs.run(with.apply(new String[]{"restore", "latest", "--target", target.toString()})),
+                    "a non-empty target is refused");
+            assertNotEquals(0, Dfs.run(with.apply(new String[]{"backup", "--no-encryption", folder.toString()})),
+                    "backups are always encrypted");
+        }
+    }
+
     private static String captureStdout(Runnable r) {
         PrintStream original = System.out;
         ByteArrayOutputStream buf = new ByteArrayOutputStream();

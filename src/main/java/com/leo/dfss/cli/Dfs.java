@@ -37,6 +37,10 @@ import java.util.concurrent.Callable;
                 Dfs.Put.class,
                 Dfs.Get.class,
                 Dfs.Status.class,
+                Dfs.Backup.class,
+                Dfs.Snapshots.class,
+                Dfs.Ls.class,
+                Dfs.Restore.class,
                 CommandLine.HelpCommand.class
         })
 public final class Dfs {
@@ -458,6 +462,106 @@ public final class Dfs {
             } finally {
                 if (config.keys() != null) config.keys().destroy();
             }
+            return 0;
+        }
+    }
+
+    /** Snapshot commands: always encrypted, so the key file is required. */
+    abstract static class SnapshotCommand extends ClientOptions {
+        ClientConfig keyedConfig() throws Exception {
+            if (noEncryption) {
+                throw new IllegalStateException("Backups are always encrypted; --no-encryption isn't available here");
+            }
+            return toConfigWithKeys();
+        }
+    }
+
+    @Command(name = "backup", mixinStandardHelpOptions = true,
+            description = "Back up a folder as a snapshot (only what changed since its last snapshot is uploaded). "
+                    + "Prints the snapshot ID.")
+    static final class Backup extends SnapshotCommand implements Callable<Integer> {
+
+        @Parameters(paramLabel = "FOLDER", description = "The folder to back up.")
+        Path folder;
+
+        @Option(names = "--host", description = "Name for this machine in the snapshot list (default: its host name).")
+        String host;
+
+        @Override
+        public Integer call() throws Exception {
+            String h = host != null ? host : java.net.InetAddress.getLocalHost().getHostName();
+            long start = System.currentTimeMillis();
+            com.leo.dfss.client.BackupClient.Result r = new com.leo.dfss.client.BackupClient(keyedConfig()).backup(folder, h);
+            System.err.printf("Snapshot %s: %d file(s), %d folder(s), %d link(s); read %d file(s); uploaded %d new chunk(s) "
+                            + "(%,d bytes), reused %d; %.1f s%n", r.snapshotId().substring(0, 8), r.files(), r.directories(),
+                    r.symlinks(), r.filesRead(), r.chunksUploaded(), r.bytesUploaded(), r.chunksReused(),
+                    (System.currentTimeMillis() - start) / 1000.0);
+            System.out.println(r.snapshotId());
+            return 0;
+        }
+    }
+
+    @Command(name = "snapshots", mixinStandardHelpOptions = true, description = "List backup snapshots, oldest first.")
+    static final class Snapshots extends SnapshotCommand implements Callable<Integer> {
+        @Override
+        public Integer call() throws Exception {
+            java.time.format.DateTimeFormatter time = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                    .withZone(java.time.ZoneId.systemDefault());
+            System.out.printf("%-9s %-17s %-20s %8s  %s%n", "ID", "TIME", "HOST", "CHUNKS", "FOLDER");
+            for (com.leo.dfss.client.SnapshotClient.Listed l : new com.leo.dfss.client.SnapshotClient(keyedConfig()).list()) {
+                System.out.printf("%-9s %-17s %-20s %8d  %s%n", l.snapshotId().substring(0, 8),
+                        time.format(java.time.Instant.ofEpochMilli(l.createdEpochMs())),
+                        l.label() == null ? "(another key)" : l.label().host(), l.dataChunks(),
+                        l.label() == null ? "" : l.label().path());
+            }
+            return 0;
+        }
+    }
+
+    @Command(name = "ls", mixinStandardHelpOptions = true, description = "List what a snapshot contains.")
+    static final class Ls extends SnapshotCommand implements Callable<Integer> {
+
+        @Parameters(index = "0", paramLabel = "SNAPSHOT", description = "Snapshot ID (or its first characters), or 'latest'.")
+        String snapshot;
+
+        @Parameters(index = "1", arity = "0..1", paramLabel = "PATH", description = "Only this file or folder.")
+        String path;
+
+        @Override
+        public Integer call() throws Exception {
+            com.leo.dfss.client.SnapshotClient client = new com.leo.dfss.client.SnapshotClient(keyedConfig());
+            java.time.format.DateTimeFormatter time = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
+                    .withZone(java.time.ZoneId.systemDefault());
+            for (com.leo.dfss.backup.SnapshotManifest.Entry e : client.manifest(client.resolve(snapshot)).entries()) {
+                if (path != null && !e.path().equals(path) && !e.path().startsWith(path + "/")) continue;
+                String kind = switch (e.type()) { case FILE -> "-"; case DIRECTORY -> "d"; case SYMLINK -> "l"; };
+                System.out.printf("%s%04o %12d %s %s%s%n", kind, e.mode(), e.size(),
+                        time.format(java.time.Instant.ofEpochMilli(e.modifiedEpochMs())), e.path(),
+                        e.type() == com.leo.dfss.backup.SnapshotManifest.Type.SYMLINK ? " -> " + e.linkTarget() : "");
+            }
+            return 0;
+        }
+    }
+
+    @Command(name = "restore", mixinStandardHelpOptions = true,
+            description = "Restore a snapshot (or one file or folder from it) into a new or empty folder.")
+    static final class Restore extends SnapshotCommand implements Callable<Integer> {
+
+        @Parameters(index = "0", paramLabel = "SNAPSHOT", description = "Snapshot ID (or its first characters), or 'latest'.")
+        String snapshot;
+
+        @Option(names = "--target", required = true, description = "Folder to restore into (must not exist, or be empty).")
+        Path target;
+
+        @Option(names = "--path", description = "Only this file or folder from the snapshot.")
+        String path;
+
+        @Override
+        public Integer call() throws Exception {
+            com.leo.dfss.client.SnapshotClient client = new com.leo.dfss.client.SnapshotClient(keyedConfig());
+            com.leo.dfss.client.SnapshotClient.RestoreResult r = client.restore(client.resolve(snapshot), target, path);
+            System.err.printf("Restored %d file(s) (%,d bytes), %d folder(s), %d link(s) into %s%n",
+                    r.files(), r.bytes(), r.directories(), r.symlinks(), target);
             return 0;
         }
     }

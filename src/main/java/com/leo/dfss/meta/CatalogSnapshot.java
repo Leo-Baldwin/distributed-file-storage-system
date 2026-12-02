@@ -8,7 +8,25 @@ import java.util.List;
  *
  * @param generation increases with every snapshot, so the newest copy in the cluster wins
  */
-public record CatalogSnapshot(long generation, long createdEpochMs, List<FileEntry> files) {
+public record CatalogSnapshot(long generation, long createdEpochMs, List<FileEntry> files,
+                              List<SnapshotEntry> snapshots) {
+
+    /** Without backup snapshots (and as read from backups made before they existed: snapshots null). */
+    public CatalogSnapshot(long generation, long createdEpochMs, List<FileEntry> files) {
+        this(generation, createdEpochMs, files, List.of());
+    }
+
+    /**
+     * One backup snapshot. Its label and manifest are encrypted by the client; the catalog only
+     * keeps them, plus which chunks the snapshot needs (to keep them safe and, later, to know
+     * which chunks nothing needs any more).
+     *
+     * @param manifestHashes the chunks holding the snapshot's encrypted manifest, in order
+     * @param dataHashes     every distinct data chunk the snapshot's files use
+     */
+    public record SnapshotEntry(String snapshotId, long createdEpochMs, String label, String manifestMac, int copies,
+                                List<String> manifestHashes, List<String> dataHashes) {
+    }
 
     /**
      * One committed file.
