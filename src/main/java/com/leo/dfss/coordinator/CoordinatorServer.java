@@ -81,6 +81,11 @@ public class CoordinatorServer {
     private final Map<String, Long> claimedUntil = new ConcurrentHashMap<>();
     // ... and chunks with deletions on their way to nodes (count as missing for commits meanwhile)
     private final Map<String, Long> doomedUntil = new ConcurrentHashMap<>();
+    // Held while garbage collection picks and dooms chunks, and while a commit claims and checks
+    // its chunks: either GC sees the commit's claim and skips the chunk, or the commit sees it doomed
+    private final Object gcLock = new Object();
+    /** Claims beyond this many are refused (the chunk is reported absent: the client re-uploads it). */
+    static final int MAX_CLAIMS = 5_000_000;
     // True only once this coordinator has finished setting itself up as leader; cleared first
     // thing when leadership is lost, so nothing acts as leader on half-built or stale state
     private volatile boolean leading;
@@ -596,6 +601,11 @@ public class CoordinatorServer {
         catalogBackup.maybeBackUp();
     }
 
+    /** @return why the last catalog backup failed, or null */
+    public String catalogBackupWarning() {
+        return catalogBackup.lastFailure();
+    }
+
     /** @return true while this Coordinator is waiting to restore its catalog from the cluster */
     public boolean isRecoveringCatalog() {
         return catalogBackup.isRecovering();
@@ -1096,13 +1106,28 @@ public class CoordinatorServer {
         boolean[] present = new boolean[hashes.size()];
         for (int i = 0; i < hashes.size(); i++) {
             String h = hashes.get(i);
-            present[i] = !locations.nodesFor(h).isEmpty() && !isDoomed(h, now);
-            if (present[i]) {
-                // The client will now refer to it without uploading: garbage collection must leave it
-                claimedUntil.put(h, now + config.gcGraceMs());
-            }
+            present[i] = hasLiveHolder(h) && !isDoomed(h, now) && claim(h, now);
+            // (claimed: the client will now refer to it without uploading, so GC must leave it)
         }
         return present;
+    }
+
+    private boolean hasLiveHolder(String hash) {
+        for (String nodeId : locations.nodesFor(hash)) {
+            NodeInfo n = nodes.get(nodeId);
+            if (n != null && n.getStatus() == NodeInfo.Status.UP) return true;
+        }
+        return false;
+    }
+
+    /** @return false if the claim table is full (then the chunk is treated as absent) */
+    private boolean claim(String hash, long now) {
+        if (claimedUntil.size() >= MAX_CLAIMS) {
+            claimedUntil.values().removeIf(until -> until <= now);
+            if (claimedUntil.size() >= MAX_CLAIMS) return false;
+        }
+        claimedUntil.put(hash, now + config.gcGraceMs());
+        return true;
     }
 
     private boolean isDoomed(String hash, long now) {
@@ -1113,9 +1138,13 @@ public class CoordinatorServer {
     /** Chunks a commit can't count on: held by no node, or being garbage collected right now. */
     private int unavailableForCommit(List<String> hashes) {
         long now = System.currentTimeMillis();
-        int doomed = 0;
-        for (String h : hashes) if (isDoomed(h, now)) doomed++;
-        return locations.countUnlocated(hashes) + doomed;
+        synchronized (gcLock) {
+            // Claim first, so a garbage collection that starts after this check leaves them alone
+            for (String h : hashes) claimedUntil.put(h, now + config.gcGraceMs());
+            int doomed = 0;
+            for (String h : hashes) if (isDoomed(h, now)) doomed++;
+            return locations.countUnlocated(hashes) + doomed;
+        }
     }
 
     /** Outcome of a garbage collection request. */
@@ -1138,11 +1167,15 @@ public class CoordinatorServer {
         if (!hasCompleteView(now)) {
             return new GcResult(false, "Not every storage node has reported its chunks yet; try again shortly", 0, 0);
         }
+        if (catalogBackup.hasPendingMerges()) {
+            return new GcResult(false, "A catalog backup reported by a node hasn't been merged yet; try again shortly", 0, 0);
+        }
         if (now - leaderSinceMs < grace) {
             return new GcResult(false, "This coordinator became leader " + (now - leaderSinceMs) / 1000
                     + " s ago; garbage collection waits one grace period (" + grace / 1000 + " s) so no upload in "
                     + "progress can be affected", 0, 0);
         }
+        synchronized (gcLock) {
         claimedUntil.values().removeIf(until -> until <= now);
         doomedUntil.values().removeIf(until -> until <= now);
         java.util.Set<String> keep = store.referencedChunks();
@@ -1167,6 +1200,7 @@ public class CoordinatorServer {
         }
         System.out.println("Garbage collection: freeing " + candidates.size() + " chunk(s) (" + tasks + " deletion(s))");
         return new GcResult(true, "Freeing " + candidates.size() + " unneeded chunk(s)", candidates.size(), tasks);
+        }
     }
 
     /** What {@link #check()} found. */
@@ -1311,11 +1345,23 @@ public class CoordinatorServer {
             }
         }
         for (com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry s : snapshots) {
-            if (store.getSnapshot(s.snapshotId()).isEmpty() && Boolean.TRUE.equals(propose(new CatalogCommand.CommitSnapshot(s)))) {
+            if (store.getSnapshot(s.snapshotId()).isEmpty() && !store.isForgotten(s.snapshotId())
+                    && Boolean.TRUE.equals(propose(new CatalogCommand.CommitSnapshot(s)))) {
                 added++;
             }
         }
         return added;
+    }
+
+    /** Merges a catalog backup's forgotten-snapshot list (and removes any of them present here). */
+    void importForgotten(List<String> ids) {
+        List<String> valid = ids.stream().filter(id -> id != null && id.matches("[0-9a-f-]{36}")).distinct().toList();
+        for (int from = 0; from < valid.size(); from += 10_000) {
+            if (propose(new CatalogCommand.ForgetSnapshots(valid.subList(from, Math.min(valid.size(), from + 10_000))))
+                    instanceof Integer n && n > 0) {
+                catalogBackup.markDirty();
+            }
+        }
     }
 
     /** Proposes a catalog setting (catalog backup bookkeeping). */

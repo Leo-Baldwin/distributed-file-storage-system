@@ -508,6 +508,10 @@ public final class Dfs {
                     r.symlinks(), r.filesRead(), r.chunksUploaded(), r.bytesUploaded(), r.chunksReused(),
                     (System.currentTimeMillis() - start) / 1000.0);
             System.out.println(r.snapshotId());
+            if (r.skipped() > 0) {
+                System.err.println("WARNING: " + r.skipped() + " item(s) couldn't be read and are NOT in this snapshot (see above)");
+                return 3; // incomplete: the snapshot exists, but scheduled runs must not report success
+            }
             return 0;
         }
     }
@@ -606,7 +610,12 @@ public final class Dfs {
                 if (policy.isEmpty()) {
                     throw new IllegalArgumentException("Nothing to do: give snapshot IDs or at least one --keep-... rule");
                 }
-                com.leo.dfss.client.SnapshotClient.ForgetPlan plan = client.plan(policy, host, path, java.time.ZoneId.systemDefault());
+                // Snapshots are labelled with the folder's real path (links resolved): match it the same way
+                String folder = path;
+                if (folder != null && java.nio.file.Files.exists(java.nio.file.Path.of(folder))) {
+                    folder = java.nio.file.Path.of(folder).toRealPath().toString();
+                }
+                com.leo.dfss.client.SnapshotClient.ForgetPlan plan = client.plan(policy, host, folder, java.time.ZoneId.systemDefault());
                 for (com.leo.dfss.client.SnapshotClient.Listed l : plan.forget()) ids.add(l.snapshotId());
                 System.err.println("Keeping " + plan.keep().size() + " snapshot(s), forgetting " + plan.forget().size());
             }
@@ -644,10 +653,13 @@ public final class Dfs {
         public Integer call() throws Exception {
             com.leo.dfss.protocol.CheckResponse r = new com.leo.dfss.client.StatusClient(toConfig()).check();
             System.out.printf("%d file(s), %d snapshot(s): %d damaged file(s), %d damaged snapshot(s), %d chunk(s) with no copy%n",
-                    r.files(), r.snapshots(), r.damagedFiles().size(), r.damagedSnapshots().size(), r.unavailableChunks());
+                    r.files(), r.snapshots(), r.damagedFilesTotal(), r.damagedSnapshotsTotal(), r.unavailableChunks());
             for (String id : r.damagedFiles()) System.out.println("damaged file " + id);
             for (String id : r.damagedSnapshots()) System.out.println("damaged snapshot " + id);
-            boolean bad = !r.damagedFiles().isEmpty() || !r.damagedSnapshots().isEmpty();
+            if (r.damagedFilesTotal() + r.damagedSnapshotsTotal() > r.damagedFiles().size() + r.damagedSnapshots().size()) {
+                System.out.println("(only the first " + com.leo.dfss.protocol.CheckResponse.LISTED + " of each are listed)");
+            }
+            boolean bad = r.damagedFilesTotal() > 0 || r.damagedSnapshotsTotal() > 0;
             if (readData != null) {
                 com.leo.dfss.client.SnapshotClient client = new com.leo.dfss.client.SnapshotClient(keyedConfig());
                 com.leo.dfss.client.SnapshotClient.VerifyResult v = client.verifyData(client.resolve(readData));
@@ -684,6 +696,10 @@ public final class Dfs {
                     s.chunks(), s.healthy(), s.underReplicated(), s.unavailable());
             System.out.printf("Activity: %d in progress; %d repairs, %d rebalancing moves, %d surplus copies removed, %d timed out%n",
                     s.tasksInFlight(), s.repairsCompleted(), s.movesCompleted(), s.surplusRemoved(), s.tasksAbandoned());
+            if (s.catalogBackupWarning() != null) {
+                System.out.println("WARNING: " + s.catalogBackupWarning()
+                        + " (until this is fixed, the catalog can't be rebuilt if every coordinator is lost)");
+            }
             return s.unavailable() > 0 ? 2 : 0; // non-zero lets scripts alert on unreadable data
         }
 

@@ -166,6 +166,8 @@ public final class MetadataStore implements AutoCloseable {
                     PRIMARY KEY (snapshot_id, role, idx)
                 )""");
         st.execute("CREATE INDEX IF NOT EXISTS snapshot_chunks_by_hash ON snapshot_chunks(hash)");
+        // Snapshots that were forgotten: never re-added (e.g. by merging an older catalog backup)
+        st.execute("CREATE TABLE IF NOT EXISTS forgotten_snapshots (snapshot_id TEXT PRIMARY KEY)");
         // How far through the replicated log this catalog is (one row)
         st.execute("CREATE TABLE IF NOT EXISTS raft_state (id INTEGER PRIMARY KEY CHECK (id = 1), applied_index INTEGER NOT NULL)");
         st.execute("""
@@ -660,13 +662,16 @@ public final class MetadataStore implements AutoCloseable {
 
     // ---------------------------------------------------------------- backup snapshots
 
+    /** Longest (encrypted) snapshot label: room for a folder path of about 700 characters. */
+    public static final int MAX_LABEL_CHARS = 1024;
+
     /** Most chunks one snapshot may reference (its list must fit one message and one log entry). */
     public static final int MAX_SNAPSHOT_CHUNKS = 300_000;
 
     /** @return true if a snapshot record is well formed (checked identically everywhere it's applied) */
     public static boolean isValidSnapshot(CatalogSnapshot.SnapshotEntry s) {
         return s != null && s.snapshotId() != null && s.snapshotId().matches("[0-9a-f-]{36}")
-                && s.label() != null && !s.label().isBlank() && s.label().length() <= 4096
+                && s.label() != null && !s.label().isBlank() && s.label().length() <= MAX_LABEL_CHARS
                 && s.manifestMac() != null && s.manifestMac().matches("[0-9a-f]{64}")
                 && s.copies() >= 1 && s.copies() <= 16
                 && s.manifestHashes() != null && !s.manifestHashes().isEmpty() && s.dataHashes() != null
@@ -675,8 +680,14 @@ public final class MetadataStore implements AutoCloseable {
                 && s.dataHashes().stream().allMatch(ChunkHashes::isValid);
     }
 
-    /** @return false if a snapshot with that ID already exists (it is left alone) */
+    /** @return false if a snapshot with that ID already exists, or was forgotten (it stays gone) */
     private boolean commitSnapshotTx(CatalogSnapshot.SnapshotEntry s) throws SQLException {
+        try (PreparedStatement ps = db.prepareStatement("SELECT 1 FROM forgotten_snapshots WHERE snapshot_id = ?")) {
+            ps.setString(1, s.snapshotId());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next()) return false;
+            }
+        }
         try (PreparedStatement ps = db.prepareStatement(
                 "INSERT OR IGNORE INTO snapshots (snapshot_id, created_ms, label, manifest_mac, copies) VALUES (?, ?, ?, ?, ?)")) {
             ps.setString(1, s.snapshotId());
@@ -724,13 +735,40 @@ public final class MetadataStore implements AutoCloseable {
     /** @return how many of the snapshots existed and were removed (their chunk lists go with them) */
     private int forgetSnapshotsTx(List<String> ids) throws SQLException {
         int removed = 0;
-        try (PreparedStatement ps = db.prepareStatement("DELETE FROM snapshots WHERE snapshot_id = ?")) {
+        try (PreparedStatement del = db.prepareStatement("DELETE FROM snapshots WHERE snapshot_id = ?");
+             PreparedStatement tomb = db.prepareStatement("INSERT OR IGNORE INTO forgotten_snapshots (snapshot_id) VALUES (?)")) {
             for (String id : ids) {
-                ps.setString(1, id);
-                removed += ps.executeUpdate();
+                del.setString(1, id);
+                removed += del.executeUpdate();
+                tomb.setString(1, id); // recorded even if absent here: it may arrive later from a backup
+                tomb.executeUpdate();
             }
         }
         return removed;
+    }
+
+    /** @return every forgotten snapshot's ID (they must never come back) */
+    public synchronized List<String> forgottenSnapshots() {
+        List<String> out = new ArrayList<>();
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("SELECT snapshot_id FROM forgotten_snapshots ORDER BY snapshot_id")) {
+            while (rs.next()) out.add(rs.getString(1));
+            return out;
+        } catch (SQLException e) {
+            throw new MetadataException("forgottenSnapshots", e);
+        }
+    }
+
+    /** @return true if this snapshot was forgotten */
+    public synchronized boolean isForgotten(String snapshotId) {
+        try (PreparedStatement ps = db.prepareStatement("SELECT 1 FROM forgotten_snapshots WHERE snapshot_id = ?")) {
+            ps.setString(1, snapshotId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new MetadataException("isForgotten", e);
+        }
     }
 
     /** @return every snapshot, oldest first, with its chunk lists */

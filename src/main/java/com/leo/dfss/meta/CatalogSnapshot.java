@@ -9,11 +9,30 @@ import java.util.List;
  * @param generation increases with every snapshot, so the newest copy in the cluster wins
  */
 public record CatalogSnapshot(long generation, long createdEpochMs, List<FileEntry> files,
-                              List<SnapshotEntry> snapshots) {
+                              List<SnapshotEntry> snapshots, List<String> forgottenSnapshots,
+                              String packedSnapshots) {
 
     /** Without backup snapshots (and as read from backups made before they existed: snapshots null). */
     public CatalogSnapshot(long generation, long createdEpochMs, List<FileEntry> files) {
-        this(generation, createdEpochMs, files, List.of());
+        this(generation, createdEpochMs, files, List.of(), List.of(), null);
+    }
+
+    /**
+     * For a new backup: snapshots go in {@code packedSnapshots} (a {@link SnapshotTable}, Base64),
+     * much smaller than listing every hash of every snapshot.
+     */
+    public static CatalogSnapshot packed(long generation, long createdEpochMs, List<FileEntry> files,
+                                         List<SnapshotEntry> snapshots, List<String> forgotten) {
+        return new CatalogSnapshot(generation, createdEpochMs, files, null, forgotten,
+                java.util.Base64.getEncoder().encodeToString(SnapshotTable.encode(snapshots)));
+    }
+
+    /** @return the snapshots, from whichever form this backup holds them in (empty if none) */
+    public List<SnapshotEntry> allSnapshots() {
+        if (packedSnapshots != null) {
+            return SnapshotTable.decode(java.util.Base64.getDecoder().decode(packedSnapshots));
+        }
+        return snapshots == null ? List.of() : snapshots;
     }
 
     /**

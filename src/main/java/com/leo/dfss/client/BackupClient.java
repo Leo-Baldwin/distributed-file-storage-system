@@ -60,8 +60,9 @@ public final class BackupClient {
     private static final Gson gson = new Gson();
 
     /** What a backup did. */
+    /** @param skipped items that couldn't be read and are not in the snapshot */
     public record Result(String snapshotId, int files, int directories, int symlinks, int filesRead,
-                         int chunksUploaded, long bytesUploaded, int chunksReused) {
+                         int chunksUploaded, long bytesUploaded, int chunksReused, int skipped) {
     }
 
     private final ClientConfig config;
@@ -87,6 +88,10 @@ public final class BackupClient {
             throw new IOException(folder + " is not a directory");
         }
         String labelPlain = SnapshotLabel.of(host, root.toString()).toJson();
+        if (cipher.encryptName(labelPlain).length() > com.leo.dfss.meta.MetadataStore.MAX_LABEL_CHARS) {
+            throw new IOException("The folder path is too long to label a snapshot with (" + root.toString().length()
+                    + " characters)");
+        }
         Map<String, SnapshotManifest.Entry> parent = previousEntries(host, root.toString());
 
         UploadTargetsResponse placement = CoordinatorClient.call(config, "UPLOAD_TARGETS_REQUEST",
@@ -94,7 +99,7 @@ public final class BackupClient {
         int copies = placement.copies();
         try (Uploader uploader = new Uploader(placement.targets())) {
             List<SnapshotManifest.Entry> entries = new ArrayList<>();
-            int[] counts = new int[4]; // files, dirs, symlinks, files read
+            int[] counts = new int[5]; // files, dirs, symlinks, files read, skipped
             Set<String> reusedPaths = new HashSet<>();
 
             Files.walkFileTree(root, new SimpleFileVisitor<>() {
@@ -125,7 +130,12 @@ public final class BackupClient {
                                     mtime, before.size(), before.chunks(), null));
                             reusedPaths.add(path);
                         } else {
-                            entries.add(readFile(root, file, mtime, uploader));
+                            SnapshotManifest.Entry read = readFileOrSkip(root, file, mtime, uploader);
+                            if (read == null) {
+                                counts[4]++;
+                                return FileVisitResult.CONTINUE;
+                            }
+                            entries.add(read);
                             counts[3]++;
                         }
                         counts[0]++;
@@ -138,6 +148,7 @@ public final class BackupClient {
                 @Override
                 public FileVisitResult visitFileFailed(Path file, IOException e) {
                     System.err.println("Skipping " + file + " (" + e.getMessage() + ")");
+                    counts[4]++;
                     return FileVisitResult.CONTINUE;
                 }
             });
@@ -157,6 +168,31 @@ public final class BackupClient {
                     if (e.type() == SnapshotManifest.Type.FILE && e.chunks().stream().anyMatch(missing::contains)) {
                         entries.set(i, readFile(root, root.resolve(e.path()), e.modifiedEpochMs(), uploader));
                         counts[3]++;
+                    }
+                }
+                uploader.flush();
+            }
+
+            // Just before committing, ask again about every chunk the snapshot needs: this renews the
+            // claims (a long backup's early ones may have expired), and any chunk that has gone
+            // meanwhile is read and uploaded again
+            for (int round = 0; round < 2; round++) {
+                Set<String> all = new LinkedHashSet<>();
+                for (SnapshotManifest.Entry e : entries) all.addAll(e.chunks());
+                Set<String> gone = uploader.absent(new ArrayList<>(all));
+                if (gone.isEmpty()) break;
+                if (round == 1) throw new IOException(gone.size() + " chunk(s) keep disappearing; is garbage collection misconfigured?");
+                uploader.forget(gone);
+                for (int i = 0; i < entries.size(); i++) {
+                    SnapshotManifest.Entry e = entries.get(i);
+                    if (e.type() == SnapshotManifest.Type.FILE && e.chunks().stream().anyMatch(gone::contains)) {
+                        SnapshotManifest.Entry again = readFileOrSkip(root, root.resolve(e.path()), e.modifiedEpochMs(), uploader);
+                        if (again == null) {
+                            entries.remove(i--);
+                            counts[4]++;
+                        } else {
+                            entries.set(i, again);
+                        }
                     }
                 }
                 uploader.flush();
@@ -188,7 +224,17 @@ public final class BackupClient {
             commit(new SnapshotCommitRequest(id, created, label, mac, copies, manifestHashes.size()),
                     manifestHashes, new ArrayList<>(dataHashes));
             return new Result(id, counts[0], counts[1], counts[2], counts[3], uploader.uploaded, uploader.uploadedBytes,
-                    dataHashes.size() - uploader.uploadedData);
+                    dataHashes.size() - uploader.uploadedData, counts[4]);
+        }
+    }
+
+    /** As {@link #readFile}, but a file that can't be read is reported and skipped (null). */
+    private SnapshotManifest.Entry readFileOrSkip(Path root, Path file, long mtime, Uploader uploader) throws IOException {
+        try {
+            return readFile(root, file, mtime, uploader);
+        } catch (java.nio.file.AccessDeniedException | java.nio.file.NoSuchFileException e) {
+            System.err.println("Skipping " + rel(root, file) + " (" + e.getClass().getSimpleName() + ")");
+            return null;
         }
     }
 
@@ -294,8 +340,17 @@ public final class BackupClient {
             this.pool = Executors.newFixedThreadPool(Math.max(1, targets.size()));
         }
 
+        /** Lets chunks that have since disappeared from the cluster be uploaded again. */
+        void forget(Set<String> hashes) {
+            seen.removeAll(hashes);
+        }
+
         void addData(String hash, byte[] bytes) throws IOException {
             if (seen.add(hash)) {
+                if (seen.size() > com.leo.dfss.meta.MetadataStore.MAX_SNAPSHOT_CHUNKS) {
+                    throw new IOException("This folder needs more than " + com.leo.dfss.meta.MetadataStore.MAX_SNAPSHOT_CHUNKS
+                            + " chunks, the most one snapshot can hold; back up its subfolders separately");
+                }
                 pendingData.add(hash);
                 queue(hash, bytes);
             }

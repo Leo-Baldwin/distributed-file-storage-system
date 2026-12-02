@@ -52,8 +52,11 @@ public final class SnapshotClient {
 
     /** @return every snapshot, oldest first */
     public List<Listed> list() throws IOException {
-        List<SnapshotInfo> infos = CoordinatorClient.call(config, "SNAPSHOTS_LIST_REQUEST", new Object(), null,
-                "SNAPSHOTS_LIST_RESPONSE", SnapshotsListResponse.class).value().snapshots();
+        byte[] body = CoordinatorClient.call(config, "SNAPSHOTS_LIST_REQUEST", new Object(), null,
+                "SNAPSHOTS_LIST_RESPONSE", Object.class).body();
+        SnapshotsListResponse response = body == null ? null : new com.google.gson.Gson().fromJson(
+                new String(body, java.nio.charset.StandardCharsets.UTF_8), SnapshotsListResponse.class);
+        List<SnapshotInfo> infos = response == null ? null : response.snapshots();
         List<Listed> out = new ArrayList<>();
         for (SnapshotInfo i : infos == null ? List.<SnapshotInfo>of() : infos) {
             SnapshotLabel label;
@@ -173,7 +176,7 @@ public final class SnapshotClient {
                                 "CHUNK_LOCATIONS_REQUEST", new Object(), ChunkHashes.pack(batch), "CHUNK_LOCATIONS_RESPONSE",
                                 ChunkLocationsResponse.class);
                         List<NodeEndpoint> nodes = reply.value().nodes() == null ? List.of() : reply.value().nodes();
-                        for (ChunkPlacements.Placement p : ChunkPlacements.decode(reply.body(), nodes.size())) {
+                        for (ChunkPlacements.Placement p : matching(batch, ChunkPlacements.decode(reply.body(), nodes.size()))) {
                             size += cipher.decryptChunk(fetcher.fetch(p.hash(), holders(p, nodes))).length;
                             chunks++;
                         }
@@ -270,7 +273,7 @@ public final class SnapshotClient {
                         "CHUNK_LOCATIONS_REQUEST", new Object(), ChunkHashes.pack(batch), "CHUNK_LOCATIONS_RESPONSE",
                         ChunkLocationsResponse.class);
                 List<NodeEndpoint> nodes = reply.value().nodes() == null ? List.of() : reply.value().nodes();
-                for (ChunkPlacements.Placement p : ChunkPlacements.decode(reply.body(), nodes.size())) {
+                for (ChunkPlacements.Placement p : matching(batch, ChunkPlacements.decode(reply.body(), nodes.size()))) {
                     byte[] plain;
                     try {
                         plain = cipher.decryptChunk(fetcher.fetch(p.hash(), holders(p, nodes)));
@@ -286,6 +289,27 @@ public final class SnapshotClient {
             throw new IOException(e.path() + " restored as " + written + " bytes, but the snapshot says " + e.size());
         }
         return written;
+    }
+
+    /**
+     * The coordinator says where chunks are, but only the authenticated manifest says which chunks
+     * a file is made of, in which order. Each fetched chunk is verified against the hash it is asked
+     * for, so that hash must be the manifest's: otherwise a coordinator could reorder or swap
+     * chunks (each would still decrypt, being ours) and a wrong file would be restored.
+     *
+     * @return {@code got}, if it lists exactly {@code expected}, in order
+     */
+    static List<ChunkPlacements.Placement> matching(List<String> expected, List<ChunkPlacements.Placement> got)
+            throws IOException {
+        if (got.size() != expected.size()) {
+            throw new IOException("The coordinator's chunk list doesn't match the snapshot (tampered with?)");
+        }
+        for (int i = 0; i < got.size(); i++) {
+            if (!got.get(i).hash().equals(expected.get(i))) {
+                throw new IOException("The coordinator's chunk list doesn't match the snapshot (tampered with?)");
+            }
+        }
+        return got;
     }
 
     /** @return {@code root/path}, refusing anything that would land outside {@code root} */

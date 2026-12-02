@@ -111,9 +111,11 @@ public class CoordinatorConnection extends Thread {
                         }
                         case "CHECK_REQUEST" -> {
                             CoordinatorServer.CheckReport r = coordinator.check();
+                            int n = com.leo.dfss.protocol.CheckResponse.LISTED;
                             writer.send(new Message("CHECK_RESPONSE", gson.toJson(new com.leo.dfss.protocol.CheckResponse(
-                                    r.files(), r.damagedFiles().stream().limit(1000).toList(), r.snapshots(),
-                                    r.damagedSnapshots().stream().limit(1000).toList(), r.unavailableChunks()))), null);
+                                    r.files(), r.damagedFiles().stream().limit(n).toList(), r.damagedFiles().size(),
+                                    r.snapshots(), r.damagedSnapshots().stream().limit(n).toList(),
+                                    r.damagedSnapshots().size(), r.unavailableChunks()))), null);
                         }
                         case "QUIT" -> {
                             writer.send(new Message("GOODBYE", "Closing connection"), null);
@@ -213,7 +215,9 @@ public class CoordinatorConnection extends Thread {
     private void handleSnapshotsList(TcpMessageWriter writer) throws IOException {
         List<com.leo.dfss.protocol.SnapshotInfo> list = coordinator.snapshots().stream()
                 .map(CoordinatorConnection::info).toList();
-        writer.send(new Message("SNAPSHOTS_LIST_RESPONSE", gson.toJson(new com.leo.dfss.protocol.SnapshotsListResponse(list))), null);
+        // In the body (up to 16 MiB), not the 64 KiB header: there can be thousands of snapshots
+        writer.send(new Message("SNAPSHOTS_LIST_RESPONSE", "{}"),
+                gson.toJson(new com.leo.dfss.protocol.SnapshotsListResponse(list)).getBytes(java.nio.charset.StandardCharsets.UTF_8));
     }
 
     private void handleSnapshotGet(Message header, TcpMessageWriter writer) throws IOException {
@@ -534,7 +538,7 @@ public class CoordinatorConnection extends Thread {
         RepairPlanner.Health h = coordinator.health();
         StatusResponse response = new StatusResponse(nodes, h.chunks(), h.healthy(), h.underReplicated(),
                 h.unavailable(), h.tasksInFlight(), h.repairsCompleted(), h.movesCompleted(),
-                h.surplusRemoved(), h.tasksAbandoned());
+                h.surplusRemoved(), h.tasksAbandoned(), coordinator.catalogBackupWarning());
         writer.send(new Message("STATUS_RESPONSE", gson.toJson(response)), null);
     }
 

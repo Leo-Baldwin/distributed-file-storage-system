@@ -37,6 +37,10 @@ dfs gc [--dry-run]                       # free the space forgotten snapshots us
 dfs check [--read-data latest]           # is everything readable? (--read-data reads it all back)
 ```
 
+`dfs backup` exits with code 3 if some files or folders couldn't be read: the snapshot exists, but
+those items are not in it (they're listed as it runs). The systemd unit treats that as a failure, so
+it shows up in `systemctl status`.
+
 Snapshots are named by their ID, any unique prefix of at least 4 characters, or `latest`. The
 client options (`--coordinator`, `--cluster-token-file`, `--key-file`, `--passphrase-file`) are
 the same as for `put`/`get`, and can come from `DFS_*` environment variables.
@@ -48,7 +52,8 @@ snapshots your key can read. A snapshot is kept if any rule keeps it: `--keep-la
 newest snapshot in each of the last N days, ISO weeks, months or years that have one. Without
 rules or IDs it does nothing, and a policy that keeps nothing is refused.
 
-Forgetting only removes the record. **`dfs gc`** then frees chunks that nothing needs: no
+Forgetting is permanent: a forgotten snapshot never comes back, even when an older catalog backup
+that still lists it is merged during recovery. Forgetting only removes the record. **`dfs gc`** then frees chunks that nothing needs: no
 committed file, no snapshot, and no catalog backup a node still points to. It is built to be safe
 to run at any time:
 
@@ -59,8 +64,13 @@ to run at any time:
 - A chunk a backup was just told is "already stored" can't be collected for a grace period.
 - Chunks being deleted count as missing for commits until the delete is done, and a delete not
   delivered within its lifetime (e.g. the node was offline) is dropped, never run late.
-- It refuses to run until every node has reported in, and for one grace period after a
-  coordinator becomes leader. Exit code 3 means "declined for now".
+- It refuses to run until every node has reported in, while a catalog backup reported by a node
+  hasn't been merged yet, and for one grace period after a coordinator becomes leader. Exit code 3
+  means "declined for now".
+- A commit claims its chunks before checking them, under the same lock garbage collection uses to
+  pick and doom chunks, and a backup re-checks every chunk it needs just before committing
+  (re-uploading anything that has gone), so even a backup that takes longer than the grace period
+  is safe.
 
 ## Scheduled backups (Linux, systemd)
 

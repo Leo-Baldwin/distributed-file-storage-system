@@ -96,6 +96,22 @@ class GarbageCollectionTest {
     }
 
     @Test
+    void aChunkHeldOnlyByAnOfflineNode_isNotReportedPresent() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
+        NodeServer node = cluster.nodes.get(0);
+        byte[] data = random(3000, 7);
+        String h = ChunkHashes.sha256Hex(data);
+        try (NodeSession s = NodeSession.open("127.0.0.1", node.getPort(), cluster.token)) {
+            s.uploadChunk(h, data);
+        }
+        TestCluster.awaitTrue(() -> anyNodeHolds(h), () -> "not reported");
+        assertTrue(cluster.coordinator.chunksPresent(List.of(h))[0]);
+        node.shutdown();
+        TestCluster.awaitTrue(() -> cluster.coordinator.countActiveNodes() == 1, () -> "node never marked down");
+        assertFalse(cluster.coordinator.chunksPresent(List.of(h))[0], "a backup must upload it again, not rely on it");
+    }
+
+    @Test
     void refusesRightAfterACoordinatorRestart() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
         cluster.restartCoordinator();

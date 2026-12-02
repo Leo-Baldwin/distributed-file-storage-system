@@ -87,6 +87,7 @@ final class CatalogBackup {
     private long lastNewPointerEpochMs;
     private long lastBackupEpochMs = System.currentTimeMillis(); // first backup one interval after start
     private boolean mergedAny;
+    private volatile String lastFailure; // shown by dfs status until a backup succeeds
     // Chunks of every catalog backup a node still points to (or this coordinator made): garbage
     // collection must keep them, since an older pointer may still need merging
     private final java.util.Set<String> protectedChunks = new java.util.HashSet<>();
@@ -109,9 +110,11 @@ final class CatalogBackup {
             protectedChunks.addAll(current.chunkHashes());
         }
         this.recovering = recover;
-        // Files committed after the last backup (e.g. just before a restart) must still be backed up
-        long lastCommit = store.maxCommittedEpochMs();
-        this.dirty = lastCommit > 0 && (current == null || lastCommit >= current.createdEpochMs());
+        // A new leader (or a restart) can't tell cheaply whether anything changed since the last
+        // backup: file commits carry times, but snapshot commits and forgets don't. So it always
+        // takes one fresh backup (on the normal schedule) once there is anything to back up.
+        this.dirty = store.maxCommittedEpochMs() > 0 || !store.loadSnapshots().isEmpty()
+                || !store.forgottenSnapshots().isEmpty();
     }
 
     /** Hashes of the current backup's chunks (kept at {@link #COPIES} copies by the repair loop). */
@@ -127,6 +130,16 @@ final class CatalogBackup {
 
     void markDirty() {
         dirty = true;
+    }
+
+    /** @return why the last catalog backup failed, or null if it succeeded (or none was due) */
+    String lastFailure() {
+        return lastFailure;
+    }
+
+    /** @return true while some reported catalog backup hasn't been merged yet */
+    synchronized boolean hasPendingMerges() {
+        return !pending.isEmpty();
     }
 
     boolean isRecovering() {
@@ -239,9 +252,10 @@ final class CatalogBackup {
             throw new IOException("catalog contents don't match their pointer");
         }
         int imported = coordinator.importCatalog(snapshot.files(), System.currentTimeMillis());
-        if (snapshot.snapshots() != null) { // null in backups made before snapshots existed
-            imported += coordinator.importSnapshots(snapshot.snapshots());
+        if (snapshot.forgottenSnapshots() != null && !snapshot.forgottenSnapshots().isEmpty()) {
+            coordinator.importForgotten(snapshot.forgottenSnapshots()); // before snapshots: forgotten ones stay gone
         }
+        imported += coordinator.importSnapshots(snapshot.allSnapshots()); // none in backups made before snapshots existed
         return imported;
     }
 
@@ -262,8 +276,8 @@ final class CatalogBackup {
         }
         lastBackupEpochMs = System.currentTimeMillis();
         try {
-            CatalogSnapshot snapshot = new CatalogSnapshot(gen, System.currentTimeMillis(), store.exportCatalog(),
-                    store.loadSnapshots());
+            CatalogSnapshot snapshot = CatalogSnapshot.packed(gen, System.currentTimeMillis(), store.exportCatalog(),
+                    store.loadSnapshots(), store.forgottenSnapshots());
             byte[] blob = seal(gzip(GSON.toJson(snapshot).getBytes(StandardCharsets.UTF_8)));
             if ((blob.length + PIECE_BYTES - 1) / PIECE_BYTES > CatalogPointer.MAX_CHUNKS) {
                 throw new IOException("catalog too large to back up (" + blob.length + " bytes)");
@@ -306,11 +320,13 @@ final class CatalogBackup {
                     coordinator.enqueueTask(n.getNodeId(), NodeTask.storeCatalogPointer(json, coordinator.getConfig().taskTtlMs()));
                 }
             }
+            lastFailure = null;
             System.out.println("Catalog backup generation " + gen + ": " + snapshot.files().size() + " file(s), "
                     + blob.length + " bytes in " + hashes.size() + " chunk(s)");
         } catch (IOException | RuntimeException e) {
             dirty = true; // try again next interval
-            System.out.println("Catalog backup failed: " + e.getMessage());
+            System.out.println("WARNING: catalog backup failed: " + e.getMessage());
+            lastFailure = "catalog backup failed at " + java.time.Instant.now() + ": " + e.getMessage();
         }
     }
 

@@ -211,6 +211,84 @@ class BackupRestoreTest {
         assertTrue(left.containsAll(List.of(a2, b2, other)) && left.size() == 3, left.toString());
     }
 
+    private void backUpCatalogAndWait() throws InterruptedException {
+        java.util.Set<String> before = new java.util.HashSet<>(cluster.nodes.get(0).readCatalogPointers());
+        cluster.coordinator.backUpCatalogNow();
+        TestCluster.awaitTrue(() -> cluster.nodes.stream().allMatch(n -> !before.containsAll(n.readCatalogPointers())),
+                () -> "the new catalog backup never reached the nodes");
+    }
+
+    /** Lets the coordinator merge every catalog backup the nodes report. */
+    private void letMergesSettle() throws InterruptedException {
+        cluster.awaitActiveNodes(3);
+        long until = System.currentTimeMillis() + 2_000;
+        while (System.currentTimeMillis() < until) {
+            cluster.coordinator.mergeReportedCatalogsNow();
+            Thread.sleep(100);
+        }
+    }
+
+    @Test
+    void aForgottenSnapshot_staysForgotten_afterRestartsAndCatalogRecovery() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        Path src = makeTree();
+        BackupClient backup = new BackupClient(client());
+        String first = backup.backup(src, "test-host").snapshotId();
+        String second = backup.backup(src, "test-host").snapshotId();
+        backUpCatalogAndWait(); // a catalog backup listing both: the nodes keep pointing to it
+
+        new SnapshotClient(client()).forget(List.of(first));
+        backUpCatalogAndWait(); // a newer catalog backup, carrying the forget
+        // On restart only the newest backup is known as merged: the older one, still listing the
+        // forgotten snapshot, is reported by the nodes and merged again
+        cluster.restartCoordinator();
+        letMergesSettle();
+        assertTrue(cluster.coordinator.getSnapshot(first).isEmpty(), "merging an older backup must not undo a forget");
+
+        cluster.replaceCoordinatorAfterLosingItsData(true);
+        TestCluster.awaitTrue(() -> !cluster.coordinator.isRecoveringCatalog(), () -> "catalog not recovered");
+        letMergesSettle();
+        assertTrue(cluster.coordinator.getSnapshot(first).isEmpty(), "nor rebuilding the catalog from the backups");
+        assertTrue(cluster.coordinator.getSnapshot(second).isPresent());
+    }
+
+    @Test
+    void hundredsOfSnapshots_canStillBeListed() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        byte[] piece = random(1000, 12);
+        String h = com.leo.dfss.common.ChunkHashes.sha256Hex(piece);
+        try (com.leo.dfss.client.NodeSession s = com.leo.dfss.client.NodeSession.open("127.0.0.1",
+                cluster.nodes.get(0).getPort(), cluster.token)) {
+            s.uploadChunk(h, piece);
+        }
+        TestCluster.awaitTrue(() -> !cluster.coordinator.getChunkLocations().nodesFor(h).isEmpty(), () -> "not reported");
+        String label = "x".repeat(com.leo.dfss.meta.MetadataStore.MAX_LABEL_CHARS); // the longest allowed
+        for (int i = 0; i < 250; i++) {
+            assertTrue(cluster.coordinator.commitSnapshot(new com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry(
+                    java.util.UUID.randomUUID().toString(), i, label, "0".repeat(64), 1, List.of(h), List.of())).ok());
+        }
+        assertEquals(250, new SnapshotClient(client()).list().size()); // used to break at about 190
+    }
+
+    @Test
+    void anUnreadableFile_isSkippedAndReported_notSilentlyMissing() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        Path src = makeTree();
+        Path locked = src.resolve("locked.bin");
+        Files.write(locked, random(1000, 13));
+        Files.setPosixFilePermissions(locked, PosixFilePermissions.fromString("---------"));
+        try {
+            BackupClient.Result r = new BackupClient(client()).backup(src, "test-host");
+            assertEquals(1, r.skipped(), "the unreadable file is counted, so the command can say so");
+            Path out = tempDir.resolve("out");
+            new SnapshotClient(client()).restore(r.snapshotId(), out, null);
+            assertFalse(Files.exists(out.resolve("locked.bin")));
+            assertTrue(Files.exists(out.resolve("docs/notes.txt")), "everything else is there");
+        } finally {
+            Files.setPosixFilePermissions(locked, PosixFilePermissions.fromString("rw-------"));
+        }
+    }
+
     @Test
     void restore_refusesANonEmptyTarget() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 3);

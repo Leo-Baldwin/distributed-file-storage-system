@@ -12,7 +12,8 @@ import java.util.List;
  */
 public record StatusResponse(List<NodeStatus> nodes, int chunks, int healthy, int underReplicated,
                              int unavailable, int tasksInFlight, long repairsCompleted,
-                             long movesCompleted, long surplusRemoved, long tasksAbandoned) {
+                             long movesCompleted, long surplusRemoved, long tasksAbandoned,
+                             String catalogBackupWarning) {
 
     /** @param state "UP", "DOWN" (within the grace period) or "LOST" */
     public record NodeStatus(String nodeId, String host, int port, String failureDomain, String state,
