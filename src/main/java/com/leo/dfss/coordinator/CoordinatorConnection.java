@@ -103,6 +103,18 @@ public class CoordinatorConnection extends Thread {
                         case "SNAPSHOT_GET_REQUEST" -> handleSnapshotGet(header, writer);
                         case "CHUNK_LOCATIONS_REQUEST" -> handleChunkLocations(received.getBody(), writer);
                         case "SNAPSHOTS_FORGET_REQUEST" -> handleSnapshotsForget(header, writer);
+                        case "GC_REQUEST" -> {
+                            com.leo.dfss.protocol.GcRequest req = parse(header, com.leo.dfss.protocol.GcRequest.class);
+                            CoordinatorServer.GcResult r = coordinator.collectGarbage(req.dryRun());
+                            writer.send(new Message("GC_RESPONSE", gson.toJson(new com.leo.dfss.protocol.GcResponse(
+                                    r.ran(), r.message(), r.candidates(), r.deleteTasks()))), null);
+                        }
+                        case "CHECK_REQUEST" -> {
+                            CoordinatorServer.CheckReport r = coordinator.check();
+                            writer.send(new Message("CHECK_RESPONSE", gson.toJson(new com.leo.dfss.protocol.CheckResponse(
+                                    r.files(), r.damagedFiles().stream().limit(1000).toList(), r.snapshots(),
+                                    r.damagedSnapshots().stream().limit(1000).toList(), r.unavailableChunks()))), null);
+                        }
                         case "QUIT" -> {
                             writer.send(new Message("GOODBYE", "Closing connection"), null);
                             running = false;
@@ -136,7 +148,8 @@ public class CoordinatorConnection extends Thread {
     private static final java.util.Set<String> LEADER_ONLY = java.util.Set.of("FILES_INIT_REQUEST", "FILES_COMMIT",
             "FILES_GET_REQUEST", "NODE_REGISTER", "NODE_HEARTBEAT", "NODE_CHUNKS_ADDED", "NODE_CHUNKS_REMOVED",
             "STATUS_REQUEST", "CHUNKS_PRESENT_REQUEST", "UPLOAD_TARGETS_REQUEST", "SNAPSHOT_COMMIT",
-            "SNAPSHOTS_LIST_REQUEST", "SNAPSHOT_GET_REQUEST", "CHUNK_LOCATIONS_REQUEST", "SNAPSHOTS_FORGET_REQUEST");
+            "SNAPSHOTS_LIST_REQUEST", "SNAPSHOT_GET_REQUEST", "CHUNK_LOCATIONS_REQUEST", "SNAPSHOTS_FORGET_REQUEST",
+            "GC_REQUEST", "CHECK_REQUEST");
 
     private void handleSnapshotsForget(Message header, TcpMessageWriter writer) throws IOException {
         com.leo.dfss.protocol.SnapshotsForgetRequest req = parse(header, com.leo.dfss.protocol.SnapshotsForgetRequest.class);

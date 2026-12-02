@@ -22,15 +22,24 @@ import java.util.List;
  * @param parityShards RECONSTRUCT: m
  * @param sources      RECONSTRUCT: surviving shards of the stripe and a node holding each
  * @param payload      STORE_CATALOG_POINTER: the pointer, as JSON
+ * @param minAgeMs     GC_DELETE: delete only if the chunk wasn't written or touched more recently than this
+ * @param issuedEpochMs GC_DELETE: when the coordinator issued it (by its clock); undelivered ones expire
  */
 public record NodeTask(String action, String hash, NodeEndpoint target, long ttlMs,
                        int shardIndex, int dataShards, int parityShards, List<ShardSource> sources,
-                       String payload) {
+                       String payload, long minAgeMs, long issuedEpochMs) {
+
+    public NodeTask(String action, String hash, NodeEndpoint target, long ttlMs, int shardIndex, int dataShards,
+                    int parityShards, List<ShardSource> sources, String payload) {
+        this(action, hash, target, ttlMs, shardIndex, dataShards, parityShards, sources, payload, 0, 0);
+    }
 
     public static final String REPLICATE = "REPLICATE";
     public static final String DELETE = "DELETE";
     public static final String RECONSTRUCT = "RECONSTRUCT";
     public static final String STORE_CATALOG_POINTER = "STORE_CATALOG_POINTER";
+    /** Garbage collection: delete a chunk nothing needs, unless it was written or touched recently. */
+    public static final String GC_DELETE = "GC_DELETE";
 
     /** One surviving shard of a stripe, and a node it can be fetched from. */
     public record ShardSource(int shardIndex, String hash, NodeEndpoint node) {
@@ -42,6 +51,10 @@ public record NodeTask(String action, String hash, NodeEndpoint target, long ttl
 
     public static NodeTask delete(String hash, long ttlMs) {
         return new NodeTask(DELETE, hash, null, ttlMs, 0, 0, 0, null, null);
+    }
+
+    public static NodeTask gcDelete(String hash, long minAgeMs, long ttlMs) {
+        return new NodeTask(GC_DELETE, hash, null, ttlMs, 0, 0, 0, null, null, minAgeMs, System.currentTimeMillis());
     }
 
     public static NodeTask reconstruct(String hash, int shardIndex, int dataShards, int parityShards,

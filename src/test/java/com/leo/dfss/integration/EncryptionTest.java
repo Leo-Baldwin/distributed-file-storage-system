@@ -73,11 +73,11 @@ class EncryptionTest {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
         Path input = secretFile();
         new UploadOrchestratorClient(client(keys)).uploadFile(input);
-        Map<Path, FileTime> before = modifiedTimes(cluster.nodes.get(0));
+        var before = chunkFileIdentities(cluster.nodes.get(0));
 
         new UploadOrchestratorClient(client(keys)).uploadFile(input);
 
-        assertEquals(before, modifiedTimes(cluster.nodes.get(0)), "same content + same key = same stored chunks");
+        assertEquals(before, chunkFileIdentities(cluster.nodes.get(0)), "same content + same key = same stored chunks");
     }
 
     @Test
@@ -205,10 +205,16 @@ class EncryptionTest {
         }
     }
 
-    private static Map<Path, FileTime> modifiedTimes(NodeServer node) throws IOException {
-        Map<Path, FileTime> times = new HashMap<>();
-        for (Path p : chunkFiles(node)) times.put(p, Files.getLastModifiedTime(p));
-        return times;
+    /**
+     * Each stored chunk file's identity (inode). A rewrite always writes a new file and renames it
+     * into place (a new identity); a repeat upload only touches the existing file (same identity).
+     */
+    private static Map<Path, Object> chunkFileIdentities(NodeServer node) throws IOException {
+        Map<Path, Object> ids = new HashMap<>();
+        for (Path p : chunkFiles(node)) {
+            ids.put(p, Files.readAttributes(p, java.nio.file.attribute.BasicFileAttributes.class).fileKey());
+        }
+        return ids;
     }
 
     private static List<Path> chunkFiles(NodeServer node) throws IOException {

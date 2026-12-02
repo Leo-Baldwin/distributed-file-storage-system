@@ -87,6 +87,9 @@ final class CatalogBackup {
     private long lastNewPointerEpochMs;
     private long lastBackupEpochMs = System.currentTimeMillis(); // first backup one interval after start
     private boolean mergedAny;
+    // Chunks of every catalog backup a node still points to (or this coordinator made): garbage
+    // collection must keep them, since an older pointer may still need merging
+    private final java.util.Set<String> protectedChunks = new java.util.HashSet<>();
 
     CatalogBackup(CoordinatorServer coordinator, MetadataStore store, ClusterToken token, boolean recover,
                   long intervalMs, long settleMs, long giveUpMs) {
@@ -103,6 +106,7 @@ final class CatalogBackup {
         this.current = CatalogPointer.fromJson(store.getSetting(SETTING_POINTER));
         if (current != null) {
             known.add(current.mac());
+            protectedChunks.addAll(current.chunkHashes());
         }
         this.recovering = recover;
         // Files committed after the last backup (e.g. just before a restart) must still be backed up
@@ -114,6 +118,11 @@ final class CatalogBackup {
     List<String> currentChunks() {
         CatalogPointer c = current;
         return c == null ? List.of() : c.chunkHashes();
+    }
+
+    /** @return chunks of catalog backups that must not be garbage collected */
+    synchronized java.util.Set<String> protectedChunks() {
+        return new java.util.HashSet<>(protectedChunks);
     }
 
     void markDirty() {
@@ -144,6 +153,7 @@ final class CatalogBackup {
                 continue;
             }
             maxSeenGeneration = Math.max(maxSeenGeneration, p.generation());
+            protectedChunks.addAll(p.chunkHashes());
             if (known.contains(p.mac()) || pending.containsKey(p.mac())) {
                 continue;
             }
@@ -284,6 +294,7 @@ final class CatalogBackup {
                 generation = Math.max(generation, gen);
                 known.add(pointer.mac());
                 current = pointer;
+                protectedChunks.addAll(hashes);
             }
             coordinator.putSetting(SETTING_GENERATION, Long.toString(gen));
             coordinator.putSetting(SETTING_POINTER, pointer.toJson());

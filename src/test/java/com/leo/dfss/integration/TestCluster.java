@@ -23,6 +23,8 @@ final class TestCluster implements AutoCloseable {
 
     static final long FAST_HEARTBEAT_MS = 200;
     static final long FAST_LOST_AFTER_MS = 1_000;
+    /** Garbage collection's grace period in tests (6 hours by default). */
+    static final long GC_GRACE_MS = 1_000;
 
     private final Path baseDir;
     private final long lostAfterMs;
@@ -96,7 +98,7 @@ final class TestCluster implements AutoCloseable {
         HostPort me = coordinatorAddresses.get(i);
         CoordinatorConfig config = new CoordinatorConfig(me.port(), baseDir.resolve("coordinator-" + (i + 1)),
                 CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500, token)
-                .withCluster(me, coordinatorAddresses).withRejoin(rejoin);
+                .withCluster(me, coordinatorAddresses).withRejoin(rejoin).withGcGrace(GC_GRACE_MS);
         CoordinatorServer c = new CoordinatorServer(config);
         startDaemon("IT-Coordinator-" + (i + 1), c::start);
         c.awaitReady(5, TimeUnit.SECONDS);
@@ -209,7 +211,7 @@ final class TestCluster implements AutoCloseable {
     private CoordinatorServer startCoordinator(int port) throws Exception {
         CoordinatorConfig config = new CoordinatorConfig(port, baseDir.resolve("coordinator"),
                 CoordinatorConfig.DEFAULT_REPLICATION_FACTOR, 1_000, 100, lostAfterMs, 100, 500, token)
-                .withCatalog(CoordinatorConfig.DEFAULT_CATALOG_INTERVAL_MS, recover);
+                .withCatalog(CoordinatorConfig.DEFAULT_CATALOG_INTERVAL_MS, recover).withGcGrace(GC_GRACE_MS);
         CoordinatorServer coordinator = new CoordinatorServer(config);
         startDaemon("IT-Coordinator", coordinator::start);
         coordinator.awaitReady(5, TimeUnit.SECONDS);

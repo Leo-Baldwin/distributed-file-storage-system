@@ -136,7 +136,16 @@ public final class RepairPlanner {
      */
     List<NodeTask> drainTasks(String nodeId) {
         Deque<NodeTask> tasks = queued.remove(nodeId);
-        return tasks == null ? List.of() : new ArrayList<>(tasks);
+        if (tasks == null) return List.of();
+        // A garbage collection delete not delivered within its lifetime is dropped: run much later,
+        // it could remove a chunk that has since become needed
+        long now = System.currentTimeMillis();
+        List<NodeTask> out = new ArrayList<>(tasks.size());
+        for (NodeTask t : tasks) {
+            if (NodeTask.GC_DELETE.equals(t.action()) && now - t.issuedEpochMs() > t.ttlMs()) continue;
+            out.add(t);
+        }
+        return out;
     }
 
     /** Computed outside the planner's lock, so {@code dfs status} never stalls planning or heartbeats. */

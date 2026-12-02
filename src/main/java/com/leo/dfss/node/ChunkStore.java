@@ -112,7 +112,11 @@ public class ChunkStore {
     private boolean putLocked(String hash, byte[] data) throws IOException {
         Path target = pathFor(hash);
         if (Files.exists(target) && isIntact(target, hash)) {
-            return false; // identical content already stored, and the stored copy is good
+            // Identical content already stored, and the stored copy is good. Mark it as just
+            // used: garbage collection never deletes a chunk that was written or touched recently,
+            // so a chunk someone is uploading again can't vanish before their commit
+            Files.setLastModifiedTime(target, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis()));
+            return false;
         }
         // Either new, or the existing copy is damaged (e.g. truncated by a power cut): (re)write it
         long previousSize = sizeOf(hash);
@@ -153,6 +157,31 @@ public class ChunkStore {
         synchronized (lockFor(hash)) {
             long size = sizeOf(hash);
             boolean deleted = Files.deleteIfExists(pathFor(hash));
+            if (deleted) {
+                usedBytes.addAndGet(-size);
+            }
+            return deleted;
+        }
+    }
+
+    /**
+     * Garbage collection's delete: only if the chunk was neither written nor touched (re-uploaded)
+     * within the last {@code minAgeMs}. Something touched recently may be about to be committed.
+     *
+     * @return true if it was deleted
+     */
+    public boolean deleteIfUntouchedFor(String hash, long minAgeMs) throws IOException {
+        ChunkHashes.requireValid(hash);
+        synchronized (lockFor(hash)) {
+            Path p = pathFor(hash);
+            if (!Files.exists(p)) {
+                return false;
+            }
+            if (System.currentTimeMillis() - Files.getLastModifiedTime(p).toMillis() < minAgeMs) {
+                return false; // recently written or used: keep it
+            }
+            long size = sizeOf(hash);
+            boolean deleted = Files.deleteIfExists(p);
             if (deleted) {
                 usedBytes.addAndGet(-size);
             }

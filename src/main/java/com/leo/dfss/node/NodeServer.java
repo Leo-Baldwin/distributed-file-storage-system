@@ -328,7 +328,7 @@ public class NodeServer {
                 if (task == null || !ChunkHashes.isValid(task.hash())) {
                     continue;
                 }
-                if (NodeTask.DELETE.equals(task.action())) {
+                if (NodeTask.DELETE.equals(task.action()) || NodeTask.GC_DELETE.equals(task.action())) {
                     // Deletes are quick and safety-critical: do them now, never behind a queue of
                     // slow copies, so they can't run long after the Coordinator stopped expecting them
                     perform(task, receivedNanos);
@@ -357,6 +357,14 @@ public class NodeServer {
                 }
             } catch (IOException e) {
                 System.out.println("Delete of " + task.hash() + " failed: " + e.getMessage());
+            }
+        } else if (NodeTask.GC_DELETE.equals(task.action())) {
+            try {
+                if (chunkStore.deleteIfUntouchedFor(task.hash(), task.minAgeMs())) {
+                    unreportedRemovals.add(task.hash());
+                }
+            } catch (IOException e) {
+                System.out.println("Garbage collection of " + task.hash() + " failed: " + e.getMessage());
             }
         } else if (NodeTask.REPLICATE.equals(task.action()) && task.target() != null) {
             replicate(task);

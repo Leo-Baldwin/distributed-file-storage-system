@@ -142,6 +142,11 @@ class DfsCliTest {
                     "a non-empty target is refused");
             assertNotEquals(0, Dfs.run(with.apply(new String[]{"backup", "--no-encryption", folder.toString()})),
                     "backups are always encrypted");
+
+            String check = captureStdout(() -> assertEquals(0, Dfs.run(with.apply(new String[]{"check", "--read-data", "latest"}))));
+            assertTrue(check.contains("0 damaged file(s), 0 damaged snapshot(s)") && check.contains("0 problem(s)"), check);
+            int gc = Dfs.run(with.apply(new String[]{"gc", "--dry-run"}));
+            assertTrue(gc == 0 || gc == 3, "ran, or declined for now: " + gc);
         }
     }
 

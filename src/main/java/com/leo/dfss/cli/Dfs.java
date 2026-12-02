@@ -43,6 +43,8 @@ import java.util.concurrent.Callable;
                 Dfs.Ls.class,
                 Dfs.Restore.class,
                 Dfs.Forget.class,
+                Dfs.Gc.class,
+                Dfs.Check.class,
                 CommandLine.HelpCommand.class
         })
 public final class Dfs {
@@ -606,6 +608,48 @@ public final class Dfs {
                 System.err.println("Forgot " + client.forget(ids) + " snapshot(s); run 'dfs gc' to free their space");
             }
             return 0;
+        }
+    }
+
+    @Command(name = "gc", mixinStandardHelpOptions = true,
+            description = "Free space: delete chunks that no file, snapshot or catalog backup needs any more "
+                    + "(only ones untouched for the grace period).")
+    static final class Gc extends ClientOptions implements Callable<Integer> {
+        @Option(names = "--dry-run", description = "Only count what would be freed.") boolean dryRun;
+
+        @Override
+        public Integer call() throws Exception {
+            com.leo.dfss.protocol.GcResponse r = new com.leo.dfss.client.StatusClient(toConfig()).collectGarbage(dryRun);
+            System.out.println(r.message());
+            return r.ran() ? 0 : 3; // 3: declined for now (e.g. just after a coordinator change); safe to retry later
+        }
+    }
+
+    @Command(name = "check", mixinStandardHelpOptions = true,
+            description = "Check every file and snapshot is fully readable; --read-data also downloads and verifies "
+                    + "every chunk of one snapshot.")
+    static final class Check extends SnapshotCommand implements Callable<Integer> {
+        @Option(names = "--read-data", paramLabel = "SNAPSHOT",
+                description = "Also read back and verify every chunk of this snapshot (ID, first characters, or 'latest').")
+        String readData;
+
+        @Override
+        public Integer call() throws Exception {
+            com.leo.dfss.protocol.CheckResponse r = new com.leo.dfss.client.StatusClient(toConfig()).check();
+            System.out.printf("%d file(s), %d snapshot(s): %d damaged file(s), %d damaged snapshot(s), %d chunk(s) with no copy%n",
+                    r.files(), r.snapshots(), r.damagedFiles().size(), r.damagedSnapshots().size(), r.unavailableChunks());
+            for (String id : r.damagedFiles()) System.out.println("damaged file " + id);
+            for (String id : r.damagedSnapshots()) System.out.println("damaged snapshot " + id);
+            boolean bad = !r.damagedFiles().isEmpty() || !r.damagedSnapshots().isEmpty();
+            if (readData != null) {
+                com.leo.dfss.client.SnapshotClient client = new com.leo.dfss.client.SnapshotClient(keyedConfig());
+                com.leo.dfss.client.SnapshotClient.VerifyResult v = client.verifyData(client.resolve(readData));
+                System.out.printf("Read back %d file(s), %d chunk(s), %,d bytes: %d problem(s)%n",
+                        v.files(), v.chunks(), v.bytes(), v.problems().size());
+                v.problems().forEach(p -> System.out.println("problem: " + p));
+                bad |= !v.problems().isEmpty();
+            }
+            return bad ? 2 : 0;
         }
     }
 

@@ -76,6 +76,11 @@ public class CoordinatorServer {
     private final PeerLinks peerLinks; // null when this coordinator works alone
     private volatile long lastNodesSeenProposalMs;
     private volatile long leaderSinceMs;
+    // Garbage collection guards (leader-only, in memory; a new leader waits a full grace period):
+    // chunks a client was told are present (it will refer to them without uploading) ...
+    private final Map<String, Long> claimedUntil = new ConcurrentHashMap<>();
+    // ... and chunks with deletions on their way to nodes (count as missing for commits meanwhile)
+    private final Map<String, Long> doomedUntil = new ConcurrentHashMap<>();
     // True only once this coordinator has finished setting itself up as leader; cleared first
     // thing when leadership is lost, so nothing acts as leader on half-built or stale state
     private volatile boolean leading;
@@ -404,6 +409,8 @@ public class CoordinatorServer {
     private synchronized void resetLiveView() {
         nodes.clear();
         locations.clear();
+        claimedUntil.clear();
+        doomedUntil.clear();
         restoreNodesFromCatalog();
     }
 
@@ -852,7 +859,7 @@ public class CoordinatorServer {
                     + " chunk hashes but got " + chunkHashes.size());
         }
 
-        int missing = locations.countUnlocated(chunkHashes);
+        int missing = unavailableForCommit(chunkHashes);
         if (missing > 0) {
             return new CommitOutcome("MISSING_CHUNKS", missing, missing + " chunk(s) not yet held by any node");
         }
@@ -901,7 +908,7 @@ public class CoordinatorServer {
             shards.add(stripe);
             allShards.addAll(stripe);
         }
-        int missing = locations.countUnlocated(allShards);
+        int missing = unavailableForCommit(allShards);
         if (missing > 0) {
             return new CommitOutcome("MISSING_CHUNKS", missing, missing + " shard(s) not yet held by any node");
         }
@@ -1085,11 +1092,131 @@ public class CoordinatorServer {
 
     /** @return for each hash, whether some node holds that chunk (so a backup needn't upload it) */
     public boolean[] chunksPresent(List<String> hashes) {
+        long now = System.currentTimeMillis();
         boolean[] present = new boolean[hashes.size()];
         for (int i = 0; i < hashes.size(); i++) {
-            present[i] = !locations.nodesFor(hashes.get(i)).isEmpty();
+            String h = hashes.get(i);
+            present[i] = !locations.nodesFor(h).isEmpty() && !isDoomed(h, now);
+            if (present[i]) {
+                // The client will now refer to it without uploading: garbage collection must leave it
+                claimedUntil.put(h, now + config.gcGraceMs());
+            }
         }
         return present;
+    }
+
+    private boolean isDoomed(String hash, long now) {
+        Long until = doomedUntil.get(hash);
+        return until != null && until > now;
+    }
+
+    /** Chunks a commit can't count on: held by no node, or being garbage collected right now. */
+    private int unavailableForCommit(List<String> hashes) {
+        long now = System.currentTimeMillis();
+        int doomed = 0;
+        for (String h : hashes) if (isDoomed(h, now)) doomed++;
+        return locations.countUnlocated(hashes) + doomed;
+    }
+
+    /** Outcome of a garbage collection request. */
+    public record GcResult(boolean ran, String message, int candidates, int deleteTasks) {
+    }
+
+    /**
+     * Frees chunks nothing needs. A chunk is deleted only if no committed file, snapshot or
+     * catalog backup needs it, no client was recently told it is present, this coordinator has
+     * known about it for longer than the grace period, and (checked by each node) it wasn't written
+     * or touched within the grace period. Refuses to run without a complete view of the nodes, or
+     * within one grace period of becoming leader (claims made to clients before that are unknown).
+     */
+    public GcResult collectGarbage(boolean dryRun) {
+        long now = System.currentTimeMillis();
+        long grace = config.gcGraceMs();
+        if (!isLeader()) {
+            throw new NotLeaderException(leaderHint());
+        }
+        if (!hasCompleteView(now)) {
+            return new GcResult(false, "Not every storage node has reported its chunks yet; try again shortly", 0, 0);
+        }
+        if (now - leaderSinceMs < grace) {
+            return new GcResult(false, "This coordinator became leader " + (now - leaderSinceMs) / 1000
+                    + " s ago; garbage collection waits one grace period (" + grace / 1000 + " s) so no upload in "
+                    + "progress can be affected", 0, 0);
+        }
+        claimedUntil.values().removeIf(until -> until <= now);
+        doomedUntil.values().removeIf(until -> until <= now);
+        java.util.Set<String> keep = store.referencedChunks();
+        keep.addAll(catalogBackup.protectedChunks());
+        keep.addAll(requiredCopies.keySet());
+        keep.addAll(shardHashes);
+        List<String> candidates = new ArrayList<>();
+        for (String h : locations.heldSince(now - grace)) {
+            if (!keep.contains(h) && !claimedUntil.containsKey(h)) candidates.add(h);
+        }
+        if (dryRun) {
+            return new GcResult(true, candidates.size() + " unneeded chunk(s) would be freed", candidates.size(), 0);
+        }
+        int tasks = 0;
+        for (String h : candidates) {
+            // Each delete runs within one task lifetime of now, or not at all (see RepairPlanner.drainTasks)
+            doomedUntil.put(h, now + config.taskTtlMs() + 5_000);
+            for (String nodeId : locations.nodesFor(h)) {
+                repairPlanner.enqueue(nodeId, com.leo.dfss.protocol.NodeTask.gcDelete(h, grace, config.taskTtlMs()));
+                tasks++;
+            }
+        }
+        System.out.println("Garbage collection: freeing " + candidates.size() + " chunk(s) (" + tasks + " deletion(s))");
+        return new GcResult(true, "Freeing " + candidates.size() + " unneeded chunk(s)", candidates.size(), tasks);
+    }
+
+    /** What {@link #check()} found. */
+    public record CheckReport(int files, List<String> damagedFiles, int snapshots, List<String> damagedSnapshots,
+                              int unavailableChunks) {
+    }
+
+    /**
+     * Checks that every committed file and snapshot can be read: each needs a held copy of every
+     * chunk (an erasure-coded file: at least k pieces of every stripe).
+     */
+    public CheckReport check() {
+        java.util.Set<String> unavailable = new java.util.HashSet<>();
+        List<String> damagedFiles = new ArrayList<>();
+        List<com.leo.dfss.meta.CatalogSnapshot.FileEntry> files = store.exportCatalog();
+        for (com.leo.dfss.meta.CatalogSnapshot.FileEntry f : files) {
+            boolean damaged = false;
+            if (f.dataShards() > 0) {
+                for (List<String> stripe : f.shardHashes()) {
+                    int held = 0;
+                    for (String h : stripe) {
+                        if (locations.nodesFor(h).isEmpty()) unavailable.add(h); else held++;
+                    }
+                    if (held < f.dataShards()) damaged = true;
+                }
+            } else {
+                for (String h : f.chunkHashes()) {
+                    if (locations.nodesFor(h).isEmpty()) {
+                        unavailable.add(h);
+                        damaged = true;
+                    }
+                }
+            }
+            if (damaged) damagedFiles.add(f.fileId());
+        }
+        List<String> damagedSnapshots = new ArrayList<>();
+        List<com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry> snaps = store.loadSnapshots();
+        for (com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry s : snaps) {
+            boolean damaged = false;
+            for (List<String> list : List.of(s.manifestHashes(), s.dataHashes())) {
+                for (String h : list) {
+                    if (locations.nodesFor(h).isEmpty()) {
+                        unavailable.add(h);
+                        damaged = true;
+                    }
+                }
+            }
+            if (damaged) damagedSnapshots.add(s.snapshotId());
+        }
+        return new CheckReport(files.size(), damagedFiles, snaps.size(), damagedSnapshots, unavailable.size());
     }
 
     /**
@@ -1127,7 +1254,7 @@ public class CoordinatorServer {
         }
         List<String> all = new ArrayList<>(s.manifestHashes());
         all.addAll(s.dataHashes());
-        int missing = locations.countUnlocated(all);
+        int missing = unavailableForCommit(all);
         if (missing > 0) {
             return new CommitOutcome("MISSING_CHUNKS", missing, missing + " chunk(s) not yet held by any node");
         }

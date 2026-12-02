@@ -148,6 +148,46 @@ public final class SnapshotClient {
         return n;
     }
 
+    /** What reading back every chunk of a snapshot found. */
+    public record VerifyResult(int files, int chunks, long bytes, List<String> problems) {
+    }
+
+    /**
+     * Reads every chunk of every file in a snapshot back from the cluster, verifying its hash and
+     * decrypting it, without writing anything: proof the snapshot can be restored.
+     */
+    public VerifyResult verifyData(String snapshotId) throws IOException {
+        SnapshotManifest manifest = manifest(snapshotId);
+        List<String> problems = new ArrayList<>();
+        int files = 0, chunks = 0;
+        long bytes = 0;
+        try (Fetcher fetcher = new Fetcher()) {
+            for (SnapshotManifest.Entry e : manifest.entries()) {
+                if (e.type() != SnapshotManifest.Type.FILE) continue;
+                files++;
+                long size = 0;
+                try {
+                    for (int from = 0; from < e.chunks().size(); from += 10_000) {
+                        List<String> batch = e.chunks().subList(from, Math.min(e.chunks().size(), from + 10_000));
+                        CoordinatorClient.Reply<ChunkLocationsResponse> reply = CoordinatorClient.call(config,
+                                "CHUNK_LOCATIONS_REQUEST", new Object(), ChunkHashes.pack(batch), "CHUNK_LOCATIONS_RESPONSE",
+                                ChunkLocationsResponse.class);
+                        List<NodeEndpoint> nodes = reply.value().nodes() == null ? List.of() : reply.value().nodes();
+                        for (ChunkPlacements.Placement p : ChunkPlacements.decode(reply.body(), nodes.size())) {
+                            size += cipher.decryptChunk(fetcher.fetch(p.hash(), holders(p, nodes))).length;
+                            chunks++;
+                        }
+                    }
+                    if (size != e.size()) problems.add(e.path() + ": " + size + " bytes, expected " + e.size());
+                } catch (IOException | ChunkCipher.DecryptionException ex) {
+                    problems.add(e.path() + ": " + ex.getMessage());
+                }
+                bytes += size;
+            }
+        }
+        return new VerifyResult(files, chunks, bytes, problems);
+    }
+
     /** What a restore did. */
     public record RestoreResult(int files, int directories, int symlinks, long bytes) {
     }

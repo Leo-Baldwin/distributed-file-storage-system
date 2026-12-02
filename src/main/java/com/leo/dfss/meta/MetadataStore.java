@@ -706,6 +706,21 @@ public final class MetadataStore implements AutoCloseable {
         return true;
     }
 
+    /** @return every chunk a committed file (its chunks or erasure-coded shards) or a snapshot needs */
+    public synchronized java.util.Set<String> referencedChunks() {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        try (Statement st = db.createStatement();
+             ResultSet rs = st.executeQuery("""
+                     SELECT fc.hash FROM file_chunks fc JOIN files f ON f.file_id = fc.file_id WHERE f.status = 'COMPLETE'
+                     UNION SELECT fs.hash FROM file_shards fs JOIN files f ON f.file_id = fs.file_id WHERE f.status = 'COMPLETE'
+                     UNION SELECT hash FROM snapshot_chunks""")) {
+            while (rs.next()) out.add(rs.getString(1));
+            return out;
+        } catch (SQLException e) {
+            throw new MetadataException("referencedChunks", e);
+        }
+    }
+
     /** @return how many of the snapshots existed and were removed (their chunk lists go with them) */
     private int forgetSnapshotsTx(List<String> ids) throws SQLException {
         int removed = 0;

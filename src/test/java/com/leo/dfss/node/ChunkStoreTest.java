@@ -131,4 +131,26 @@ class ChunkStoreTest {
 
         assertEquals(java.util.List.of(hash), store.listHashes());
     }
+
+    @Test
+    void garbageCollection_neverDeletesAChunkWrittenOrTouchedRecently() throws Exception {
+        ChunkStore store = new ChunkStore(tempDir);
+        byte[] data = "garbage-collected?".getBytes();
+        String h = com.leo.dfss.common.ChunkHashes.sha256Hex(data);
+        store.put(h, data);
+        assertFalse(store.deleteIfUntouchedFor(h, 60_000), "just written");
+
+        java.nio.file.Path file;
+        try (var s = java.nio.file.Files.walk(tempDir)) {
+            file = s.filter(p -> p.getFileName().toString().equals(h)).findFirst().orElseThrow();
+        }
+        java.nio.file.Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 3_600_000));
+        store.put(h, data); // uploaded again (de-duplicated): someone is about to refer to it
+        assertFalse(store.deleteIfUntouchedFor(h, 60_000), "touched by the repeat upload");
+        assertTrue(store.has(h));
+
+        java.nio.file.Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 3_600_000));
+        assertTrue(store.deleteIfUntouchedFor(h, 60_000), "old and untouched: collected");
+        assertFalse(store.has(h));
+    }
 }

@@ -40,12 +40,12 @@ class ContentAddressingTest {
         Path copy = Files.copy(original, tempDir.resolve("b.bin"));
 
         new UploadOrchestratorClient(client).uploadFile(original);
-        java.util.Map<Path, java.nio.file.attribute.FileTime> before = modifiedTimes(cluster.nodes.get(0));
+        var before = chunkFileIdentities(cluster.nodes.get(0));
         String secondId = new UploadOrchestratorClient(client).uploadFile(copy);
 
         // Content-addressed paths can't create duplicate files, so counting files proves nothing;
         // check that no stored chunk was rewritten at all
-        assertEquals(before, modifiedTimes(cluster.nodes.get(0)), "identical content must not be written again");
+        assertEquals(before, chunkFileIdentities(cluster.nodes.get(0)), "identical content must not be written again");
         Path out = new DownloadOrchestratorClient(client).downloadFile(secondId, tempDir.resolve("out"));
         assertArrayEquals(Files.readAllBytes(original), Files.readAllBytes(out));
     }
@@ -128,13 +128,16 @@ class ContentAddressingTest {
         return Files.write(tempDir.resolve(name), bytes);
     }
 
-    private static java.util.Map<Path, java.nio.file.attribute.FileTime> modifiedTimes(NodeServer node)
-            throws IOException {
-        java.util.Map<Path, java.nio.file.attribute.FileTime> times = new java.util.HashMap<>();
+    /**
+     * Each stored chunk file's identity (inode). A rewrite always writes a new file and renames it
+     * into place (a new identity); a repeat upload only touches the existing file (same identity).
+     */
+    private static java.util.Map<Path, Object> chunkFileIdentities(NodeServer node) throws IOException {
+        java.util.Map<Path, Object> ids = new java.util.HashMap<>();
         for (Path chunk : chunkFiles(node)) {
-            times.put(chunk, Files.getLastModifiedTime(chunk));
+            ids.put(chunk, Files.readAttributes(chunk, java.nio.file.attribute.BasicFileAttributes.class).fileKey());
         }
-        return times;
+        return ids;
     }
 
     private static void corrupt(Path chunk) throws IOException {

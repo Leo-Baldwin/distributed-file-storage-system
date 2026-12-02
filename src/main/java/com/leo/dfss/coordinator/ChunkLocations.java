@@ -20,13 +20,19 @@ public final class ChunkLocations {
 
     private final Map<String, Set<String>> nodesByHash = new HashMap<>();
     private final Map<String, Set<String>> hashesByNode = new HashMap<>();
+    // When this coordinator first learned that some node holds each chunk (garbage collection only
+    // considers chunks it has known about for a while; reset when it becomes leader)
+    private final Map<String, Long> firstSeen = new HashMap<>();
 
     /** Records that {@code nodeId} holds each of {@code hashes}. */
     public synchronized void add(String nodeId, Collection<String> hashes) {
         Set<String> held = hashesByNode.computeIfAbsent(nodeId, k -> new HashSet<>());
         for (String hash : hashes) {
             if (held.add(hash)) {
-                nodesByHash.computeIfAbsent(hash, k -> new HashSet<>()).add(nodeId);
+                nodesByHash.computeIfAbsent(hash, k -> {
+                    firstSeen.put(k, System.currentTimeMillis());
+                    return new HashSet<>();
+                }).add(nodeId);
             }
         }
     }
@@ -44,6 +50,7 @@ public final class ChunkLocations {
                     nodes.remove(nodeId);
                     if (nodes.isEmpty()) {
                         nodesByHash.remove(hash);
+                        firstSeen.remove(hash);
                     }
                 }
             }
@@ -55,6 +62,16 @@ public final class ChunkLocations {
     public synchronized void clear() {
         nodesByHash.clear();
         hashesByNode.clear();
+        firstSeen.clear();
+    }
+
+    /** @return every chunk some node holds that this coordinator has known about since before {@code cutoffMs} */
+    public synchronized List<String> heldSince(long cutoffMs) {
+        List<String> out = new java.util.ArrayList<>();
+        for (Map.Entry<String, Long> e : firstSeen.entrySet()) {
+            if (e.getValue() < cutoffMs) out.add(e.getKey());
+        }
+        return out;
     }
 
     public synchronized void clearNode(String nodeId) {
@@ -68,6 +85,7 @@ public final class ChunkLocations {
                 nodes.remove(nodeId);
                 if (nodes.isEmpty()) {
                     nodesByHash.remove(hash);
+                    firstSeen.remove(hash);
                 }
             }
         }
