@@ -20,6 +20,7 @@ public final class DataKeys {
     private final byte[] nonceKey;
     private final byte[] nameKey;
     private final byte[] manifestKey;
+    private final byte[] chunkingSeed;
 
     public DataKeys(byte[] masterKey) {
         if (masterKey == null || masterKey.length != MASTER_KEY_BYTES) {
@@ -30,6 +31,7 @@ public final class DataKeys {
         this.nonceKey = derive("dfs chunk nonce v1");
         this.nameKey = derive("dfs name encryption v1");
         this.manifestKey = derive("dfs manifest authentication v1");
+        this.chunkingSeed = derive("dfs content chunking v1");
     }
 
     /** @return a fresh random master key */
@@ -64,6 +66,15 @@ public final class DataKeys {
         return manifestKey;
     }
 
+    /**
+     * @return the secret that decides where files are cut into chunks (a copy). Secret so that
+     * chunk sizes alone don't reveal which well-known files are stored; the same for every machine
+     * holding this key, so they still produce identical, de-duplicated chunks.
+     */
+    public byte[] chunkingSeed() {
+        return chunkingSeed.clone();
+    }
+
     /** @return true if both hold the same master key (constant-time comparison) */
     public boolean sameAs(DataKeys other) {
         return java.security.MessageDigest.isEqual(masterKey, other.masterKey);
@@ -81,5 +92,6 @@ public final class DataKeys {
         Arrays.fill(nonceKey, (byte) 0);
         Arrays.fill(nameKey, (byte) 0);
         Arrays.fill(manifestKey, (byte) 0);
+        Arrays.fill(chunkingSeed, (byte) 0);
     }
 }
