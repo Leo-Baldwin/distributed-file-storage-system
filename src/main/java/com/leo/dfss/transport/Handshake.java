@@ -16,9 +16,10 @@ import java.util.HexFormat;
  * token without sending it:
  *
  * <pre>
- *   server → WELCOME     {serverChallenge}
- *   client → AUTH        {clientChallenge, proof = HMAC(token, "client" | sc | cc)}
- *   server → AUTH_OK     {proof = HMAC(token, "server" | sc | cc)}     or ERROR + close
+ *   server → WELCOME     {serverChallenge, serverEphemeral}
+ *   client → AUTH        {clientChallenge, clientEphemeral, proof = HMAC(token, "client" | transcript)}
+ *   server → AUTH_OK     {proof = HMAC(token, "server" | transcript)}     or ERROR + close
+ *   transcript = sc | cc | serverEphemeral | clientEphemeral
  * </pre>
  *
  * Both challenges are fresh random values, so a recorded exchange can't be replayed, and the
@@ -26,25 +27,29 @@ import java.util.HexFormat;
  * configured on either side, WELCOME carries no challenge and the handshake is skipped (only for
  * explicitly insecure setups and old tests).
  *
- * <b>Session integrity.</b> Both sides then derive one key per direction from the token and
- * both challenges, and every later message carries an HMAC over its sequence number, header and
- * body ({@link TcpMessageReader#enableMac}). Someone on the network path who lets the handshake
- * complete (or relays it) therefore can't inject, alter, replay or reorder anything afterwards.
+ * <b>Encrypted sessions with forward secrecy.</b> The ephemerals are one-time X25519 public keys
+ * (built into Java). Each side combines its private half with the other's public half into a
+ * shared secret that is never sent and is forgotten when the connection closes. One key per
+ * direction is derived from that secret and the token (HKDF), and every later message is
+ * encrypted and authenticated with it (AES-256-GCM, {@link TcpMessageReader#enableEncryption}).
+ * The proofs cover both ephemerals, so nobody can substitute their own. Someone on the network can
+ * therefore read nothing and can't inject, alter, replay or reorder anything. And because the
+ * secret depends on keys that no longer exist, even a cluster token stolen later can't decrypt
+ * traffic recorded today.
  *
  * <b>Before authentication</b> a peer may send one small message (no body), must finish within
  * one overall deadline, and only a limited number may be pending at once, so tokenless peers
  * can't exhaust memory or threads.
  *
- * The handshake authenticates; it does not encrypt the connection. Data is already encrypted by
- * clients and verified by hash; for network-level privacy run the cluster over WireGuard/Tailscale.
+ * Without a token (only with --insecure-no-auth) there is no handshake and no encryption.
  */
 public final class Handshake {
 
     /** WELCOME payload. A null challenge means the server doesn't require authentication. */
-    public record Welcome(String text, String challenge) {
+    public record Welcome(String text, String challenge, String ephemeral) {
     }
 
-    private record Auth(String clientChallenge, String proof) {
+    private record Auth(String clientChallenge, String ephemeral, String proof) {
     }
 
     private record AuthOk(String proof) {
@@ -79,7 +84,9 @@ public final class Handshake {
     public static boolean server(Socket socket, TcpMessageReader reader, TcpMessageWriter writer,
                                  ClusterToken token, String welcomeText) throws IOException {
         String serverChallenge = token == null ? null : randomHex();
-        writer.send(new Message("WELCOME", GSON.toJson(new Welcome(welcomeText, serverChallenge))), null);
+        java.security.KeyPair ephemeral = token == null ? null : KeyExchange.generate();
+        String serverEphemeral = ephemeral == null ? null : KeyExchange.encode(ephemeral.getPublic());
+        writer.send(new Message("WELCOME", GSON.toJson(new Welcome(welcomeText, serverChallenge, serverEphemeral))), null);
         if (token == null) {
             return true;
         }
@@ -121,19 +128,31 @@ public final class Handshake {
             } catch (RuntimeException e) {
                 auth = null;
             }
-            if (auth == null || auth.clientChallenge() == null || auth.proof() == null
-                    || !validHex(auth.clientChallenge()) || !validHex(auth.proof())
-                    || !MessageDigest.isEqual(HexFormat.of().parseHex(auth.proof()),
-                    proof(token, "client", serverChallenge, auth.clientChallenge()))) {
+            if (auth == null || auth.clientChallenge() == null || auth.proof() == null || auth.ephemeral() == null
+                    || !validHex(auth.clientChallenge()) || !validHex(auth.proof())) {
+                log(socket, "malformed AUTH");
+                writer.send(new Message("ERROR", "Authentication failed"), null);
+                return false;
+            }
+            String transcript = transcript(serverChallenge, auth.clientChallenge(), serverEphemeral, auth.ephemeral());
+            if (!MessageDigest.isEqual(HexFormat.of().parseHex(auth.proof()), proof(token, "client", transcript))) {
                 log(socket, "wrong proof (different cluster token?)");
                 writer.send(new Message("ERROR", "Authentication failed"), null);
                 return false;
             }
+            byte[] shared;
+            try {
+                shared = KeyExchange.sharedSecret(ephemeral.getPrivate(), KeyExchange.decode(auth.ephemeral()));
+            } catch (IOException e) {
+                log(socket, e.getMessage());
+                writer.send(new Message("ERROR", "Authentication failed"), null);
+                return false;
+            }
             writer.send(new Message("AUTH_OK", GSON.toJson(new AuthOk(
-                    HexFormat.of().formatHex(proof(token, "server", serverChallenge, auth.clientChallenge()))))), null);
-            // Everything after this point is authenticated message by message
-            reader.enableMac(sessionKey(token, "c2s", serverChallenge, auth.clientChallenge()));
-            writer.enableMac(sessionKey(token, "s2c", serverChallenge, auth.clientChallenge()));
+                    HexFormat.of().formatHex(proof(token, "server", transcript))))), null);
+            // Everything after this point is encrypted and authenticated, message by message
+            reader.enableEncryption(sessionKey(token, shared, transcript, "c2s"));
+            writer.enableEncryption(sessionKey(token, shared, transcript, "s2c"));
             return true;
         } finally {
             deadline.cancel(false);
@@ -184,7 +203,7 @@ public final class Handshake {
         try {
             welcome = GSON.fromJson(msg.getHeader().getData(), Welcome.class);
         } catch (RuntimeException e) {
-            welcome = new Welcome(msg.getHeader().getData(), null); // a plain-text WELCOME: no auth
+            welcome = new Welcome(msg.getHeader().getData(), null, null); // a plain-text WELCOME: no auth
         }
         String serverChallenge = welcome == null ? null : welcome.challenge();
         if (serverChallenge == null) {
@@ -197,13 +216,17 @@ public final class Handshake {
         if (token == null) {
             throw new IOException("Peer requires a cluster token, and none is configured");
         }
-        if (!validHex(serverChallenge)) {
+        if (!validHex(serverChallenge) || welcome.ephemeral() == null) {
             throw new IOException("Malformed authentication challenge");
         }
+        java.security.KeyPair ephemeral = KeyExchange.generate();
+        String clientEphemeral = KeyExchange.encode(ephemeral.getPublic());
+        byte[] shared = KeyExchange.sharedSecret(ephemeral.getPrivate(), KeyExchange.decode(welcome.ephemeral()));
 
         String clientChallenge = randomHex();
-        writer.send(new Message("AUTH", GSON.toJson(new Auth(clientChallenge,
-                HexFormat.of().formatHex(proof(token, "client", serverChallenge, clientChallenge))))), null);
+        String transcript = transcript(serverChallenge, clientChallenge, welcome.ephemeral(), clientEphemeral);
+        writer.send(new Message("AUTH", GSON.toJson(new Auth(clientChallenge, clientEphemeral,
+                HexFormat.of().formatHex(proof(token, "client", transcript))))), null);
 
         ReceivedMessage reply = reader.read();
         if (reply == null) {
@@ -220,27 +243,34 @@ public final class Handshake {
             ok = null;
         }
         if (ok == null || ok.proof() == null || !validHex(ok.proof())
-                || !MessageDigest.isEqual(HexFormat.of().parseHex(ok.proof()),
-                proof(token, "server", serverChallenge, clientChallenge))) {
+                || !MessageDigest.isEqual(HexFormat.of().parseHex(ok.proof()), proof(token, "server", transcript))) {
             throw new IOException("Peer failed to prove it holds the cluster token");
         }
-        writer.enableMac(sessionKey(token, "c2s", serverChallenge, clientChallenge));
-        reader.enableMac(sessionKey(token, "s2c", serverChallenge, clientChallenge));
+        writer.enableEncryption(sessionKey(token, shared, transcript, "c2s"));
+        reader.enableEncryption(sessionKey(token, shared, transcript, "s2c"));
     }
 
     private static void log(Socket socket, String reason) {
         System.out.println("Handshake with " + socket.getRemoteSocketAddress() + " failed: " + reason);
     }
 
-    /** A per-connection, per-direction key: only the two peers that just authenticated can compute it. */
-    private static byte[] sessionKey(ClusterToken token, String direction, String serverChallenge, String clientChallenge) {
-        return token.mac(("dfs-session-v1|" + direction + "|" + serverChallenge + "|" + clientChallenge)
-                .getBytes(StandardCharsets.US_ASCII));
+    /** Everything both proofs and the session keys are bound to. */
+    private static String transcript(String serverChallenge, String clientChallenge, String serverEphemeral,
+                                     String clientEphemeral) {
+        return serverChallenge + "|" + clientChallenge + "|" + serverEphemeral + "|" + clientEphemeral;
     }
 
-    private static byte[] proof(ClusterToken token, String role, String serverChallenge, String clientChallenge) {
-        return token.mac(("dfs-auth-v1|" + role + "|" + serverChallenge + "|" + clientChallenge)
-                .getBytes(StandardCharsets.US_ASCII));
+    /**
+     * A per-connection, per-direction key from the one-time shared secret (secrecy, even if the
+     * token leaks later) and the token (only cluster members, who authenticated this transcript).
+     */
+    private static byte[] sessionKey(ClusterToken token, byte[] shared, String transcript, String direction) {
+        byte[] salt = token.mac(("dfs-session-v2|" + transcript).getBytes(StandardCharsets.US_ASCII));
+        return com.leo.dfss.crypto.Hkdf.derive(shared, salt, ("dfs-session-v2|" + direction).getBytes(StandardCharsets.US_ASCII), 32);
+    }
+
+    private static byte[] proof(ClusterToken token, String role, String transcript) {
+        return token.mac(("dfs-auth-v2|" + role + "|" + transcript).getBytes(StandardCharsets.US_ASCII));
     }
 
     private static String randomHex() {

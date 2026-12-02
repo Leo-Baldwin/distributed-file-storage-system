@@ -41,28 +41,50 @@ public class TcpMessageReader {
         this.in = new DataInputStream(new BufferedInputStream(inputStream, 64 * 1024));
     }
 
-    /** Length of the per-message authentication tag once {@link #enableMac} has been called. */
-    public static final int MAC_BYTES = 32;
-
-    private javax.crypto.Mac mac;   // null until the handshake has established a session key
-    private long sequence;          // number of authenticated messages received so far
+    private FrameCipher cipher; // null until the handshake has agreed this direction's key
 
     /**
-     * From now on every message must end with HMAC-SHA256(sessionKey, sequence | header | body).
-     * Called once the handshake has derived a session key, so a message injected, altered,
-     * replayed or reordered by someone on the network path is rejected.
+     * From now on every message must be one sealed block, encrypted and authenticated with this
+     * direction's session key, in sequence (see {@link TcpMessageWriter}).
      */
-    public void enableMac(byte[] sessionKey) {
-        this.mac = TcpMessageWriter.newMac(sessionKey);
-        this.sequence = 0;
+    public void enableEncryption(byte[] sessionKey) {
+        this.cipher = new FrameCipher(sessionKey);
     }
 
-    /**
-     * Blocks until a full framed message is read.
-     *
-     * @return a {@link ReceivedMessage} (header + optional body), or {@code null} if EOF is reached
-     * @throws IOException if the stream is corrupted or a framing rule is violated
-     */
+    /** Reads one sealed message: opens (decrypts and authenticates) it, then parses what's inside. */
+    private ReceivedMessage readSealed(int maxHeaderBytes, int maxBodyBytes) throws IOException {
+        int sealedLength = in.readInt();
+        // Bounded before allocating: nobody can make us allocate more than the largest valid message
+        long max = 4L + maxHeaderBytes + maxBodyBytes + FrameCipher.TAG_BYTES;
+        if (sealedLength < 4 + FrameCipher.TAG_BYTES || sealedLength > max) {
+            throw new IOException("Invalid sealed message length: " + sealedLength);
+        }
+        byte[] sealed = new byte[sealedLength];
+        in.readFully(sealed);
+        java.nio.ByteBuffer plain = java.nio.ByteBuffer.wrap(cipher.open(sealed)); // authenticated from here on
+        int headerLength = plain.getInt();
+        if (headerLength <= 0 || headerLength > maxHeaderBytes || headerLength > plain.remaining()) {
+            throw new IOException("Invalid header length: " + headerLength);
+        }
+        byte[] headerBytes = new byte[headerLength];
+        plain.get(headerBytes);
+        Message header;
+        try {
+            header = GSON.fromJson(new String(headerBytes, StandardCharsets.UTF_8), Message.class);
+        } catch (com.google.gson.JsonParseException e) {
+            throw new IOException("Invalid header JSON", e);
+        }
+        if (header == null || header.getBodyLength() != plain.remaining() || header.getBodyLength() > maxBodyBytes) {
+            throw new IOException("Invalid body length");
+        }
+        byte[] body = null;
+        if (plain.remaining() > 0) {
+            body = new byte[plain.remaining()];
+            plain.get(body);
+        }
+        return new ReceivedMessage(header, body);
+    }
+
     public ReceivedMessage read() throws IOException {
         return read(MAX_HEADER_BYTES, MAX_BODY_BYTES);
     }
@@ -73,6 +95,9 @@ public class TcpMessageReader {
      */
     public ReceivedMessage read(int maxHeaderBytes, int maxBodyBytes) throws IOException {
         try {
+            if (cipher != null) {
+                return readSealed(maxHeaderBytes, maxBodyBytes);
+            }
             // 1) Read the 4-byte header length (EOFException indicates end-of-stream)
             int headerLength = in.readInt(); // throws EOFException if stream is closed.
 
@@ -107,17 +132,6 @@ public class TcpMessageReader {
             if (bodyLength > 0) {
                 body = new byte[bodyLength];
                 in.readFully(body);
-            }
-
-            // 4) With a session key, the message must carry a valid tag for this exact position
-            if (mac != null) {
-                byte[] tag = new byte[MAC_BYTES];
-                in.readFully(tag);
-                byte[] expected = TcpMessageWriter.tag(mac, sequence, headerBytes, body);
-                if (!java.security.MessageDigest.isEqual(tag, expected)) {
-                    throw new IOException("Message authentication failed (tampered, injected or replayed)");
-                }
-                sequence++;
             }
 
             return new ReceivedMessage(header, body);

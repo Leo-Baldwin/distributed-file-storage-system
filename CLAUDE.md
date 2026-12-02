@@ -61,7 +61,7 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
 - **New protocol messages:** add a POJO in `protocol/`, send it as `new Message("TYPE", gson.toJson(pojo))` with an optional body, add a `case` to the receiving connection's switch, and reply with an `ERROR` message (never an uncaught exception) on bad input.
 - **Security model (Phase 4):**
   - **The data key** (`crypto/DataKeys`, unlocked from the key file by `crypto/KeyFile`) is used only by clients: `ClientConfig.keys`. Chunks are encrypted with `crypto/ChunkCipher` *before* hashing.
-  - **The cluster token** (`crypto/ClusterToken`) is held by every machine. `transport/Handshake` runs on every connection: `server` in `CoordinatorConnection` / `NodeConnection`, `client` in `CoordinatorClient` / `NodeSession` / `NodeServer`.
+  - **The cluster token** (`crypto/ClusterToken`) is held by every machine. The handshake (`transport/Handshake`) mutually authenticates with it and runs a one-time X25519 exchange (`KeyExchange`). Every later message is sealed with AES-256-GCM per direction (`FrameCipher`, the sequence number as nonce). Proofs and keys are bound to the whole transcript, including both ephemerals. `transport/Handshake` runs on every connection: `server` in `CoordinatorConnection` / `NodeConnection`, `client` in `CoordinatorClient` / `NodeSession` / `NodeServer`.
   - **Never** give storage nodes or the Coordinator the data key.
   - `TestCluster` runs authenticated. The CLI tests pass `--cluster-token-file cluster.tokenFile` and use `--key-file` / `--passphrase-file` in temp directories. Never touch the real `~/.config/dfs`.
 - **Catalog backup** (`coordinator/CatalogBackup`):

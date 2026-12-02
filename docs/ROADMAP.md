@@ -89,7 +89,7 @@ This builds on the dissertation's replication: writes go to several copies, hear
 - **Whole-host recovery guide:** if a machine is destroyed, install `dfs`, join the cluster with the key, and restore its last snapshot.
 
 ## Phase 7: Deployment and joining
-- Docker Compose for a local test cluster, and systemd units for real Linux hosts. Tailscale or WireGuard for hosts on other networks.
+- systemd units for real Linux hosts. Every connection encrypted with forward secrecy, built in (instead of Tailscale or WireGuard, to avoid relying on outside companies or software).
 - **Join from a USB stick:**
   - a self-contained build per platform
   - `dfs invite` prints a single-use code

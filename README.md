@@ -207,7 +207,7 @@ Two separate secrets protect the cluster:
 - **What it reveals:** machines holding the token could read the catalog (sizes, which chunks belong together). Encrypted files' names stay encrypted under your data key, and each encrypted file's authenticated record is still checked on download.
 
 **Not covered yet:**
-- Connections are authenticated (every message) but not encrypted. File data is already encrypted, but chunk hashes, sizes and control messages are visible on the network. Run the cluster over WireGuard or Tailscale for network privacy (Phase 7).
+- **Every connection is encrypted** (AES-256-GCM) after a mutual handshake proving both ends hold the cluster token. Each connection makes one-time X25519 keys, so traffic recorded today stays unreadable even if the cluster token leaks later (forward secrecy). Altered, injected, replayed or reordered messages are rejected. Only message sizes and timing are visible on the network. Built in: nothing like a VPN is needed between your machines at home.
 - Recovery is manual: losing the Coordinator stops uploads and downloads until a replacement is started. Automatic failover between several Coordinators comes in Phase 5.
 
 ### On-Disk Storage Layout
@@ -489,7 +489,7 @@ Fixed limits:
 
 - **Coordinator membership is fixed** — The coordinators are listed when they start. To add or remove one, restart them all with the new list; there are no online membership changes yet. A majority must be up. If every coordinator is lost, the catalog can still be restored from its backup in the cluster (`--recover-catalog`), minus files committed after the last backup (60 s by default).
 - **A cut-off leader may answer briefly** — A leader cut off from the others steps down within about a second (check quorum). Until then it can answer lookups from its own, possibly slightly stale, catalog. It can't commit anything.
-- **Connections aren't encrypted** — Every message is authenticated, and file data is encrypted before it's sent, but chunk hashes, sizes and control messages are visible on the network. Use WireGuard or Tailscale (Phase 7).
+- **Message sizes are visible on the network** — Contents are encrypted, but someone watching can see how big messages are and when they are sent. For machines on other networks (e.g. an off-site host), you still need a way to reach them, such as port forwarding or your own VPN.
 - **Planning scales with the number of chunks** — Each repair cycle re-examines every chunk and stripe. That's fine for a home cluster, but it will need an incremental index at around a million chunks.
 - **Clients are trusted** — The Coordinator doesn't check that an erasure-coded stripe really encodes its chunk. Any client holding the cluster token can commit, so a buggy client could commit a stripe that can't be decoded. Downloads would still never return wrong data (every decoded chunk is verified), but rebuilds of that stripe would keep failing.
 - **Extra shard copies aren't cleaned up** — If a lost machine returns after its shards were rebuilt elsewhere, both copies are kept. That costs storage, not safety.

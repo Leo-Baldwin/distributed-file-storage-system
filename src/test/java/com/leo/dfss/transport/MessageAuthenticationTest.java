@@ -10,7 +10,10 @@ import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-/** After the handshake, every message is bound to the session key and its position in the stream. */
+/**
+ * After the handshake every message is encrypted and authenticated, bound to the session key and
+ * its position in the stream.
+ */
 class MessageAuthenticationTest {
 
     private final byte[] key = new byte[32];
@@ -18,7 +21,7 @@ class MessageAuthenticationTest {
     private byte[] frames(byte[] sessionKey, String... types) throws IOException {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         TcpMessageWriter w = new TcpMessageWriter(buf);
-        w.enableMac(sessionKey);
+        w.enableEncryption(sessionKey);
         for (String t : types) {
             w.send(new Message(t, "{}"), new byte[]{1, 2, 3});
         }
@@ -27,7 +30,7 @@ class MessageAuthenticationTest {
 
     private TcpMessageReader reader(byte[] bytes, byte[] sessionKey) {
         TcpMessageReader r = new TcpMessageReader(new ByteArrayInputStream(bytes));
-        r.enableMac(sessionKey);
+        r.enableEncryption(sessionKey);
         return r;
     }
 
@@ -72,5 +75,29 @@ class MessageAuthenticationTest {
         byte[] other = Arrays.copyOf(key, 32);
         other[0] = 1;
         assertThrows(IOException.class, () -> reader(frames(other, "A"), key).read());
+    }
+
+    @Test
+    void nothingAboutAMessage_isVisibleOnTheWire() throws Exception {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        TcpMessageWriter w = new TcpMessageWriter(buf);
+        w.enableEncryption(key);
+        byte[] body = "chunk hashes and file sizes".getBytes();
+        w.send(new Message("FILES_GET_REQUEST", "{\"fileId\":\"secret-file-id\"}"), body);
+        String wire = new String(buf.toByteArray(), java.nio.charset.StandardCharsets.ISO_8859_1);
+        for (String visible : new String[]{"FILES_GET_REQUEST", "secret-file-id", "chunk hashes", "bodyLength"}) {
+            assertFalse(wire.contains(visible), visible + " must not be readable on the network");
+        }
+        TcpMessageReader r = new TcpMessageReader(new ByteArrayInputStream(buf.toByteArray()));
+        r.enableEncryption(key);
+        var m = r.read();
+        assertEquals("FILES_GET_REQUEST", m.getHeader().getType());
+        assertArrayEquals(body, m.getBody());
+    }
+
+    @Test
+    void aHugeClaimedLength_isRefusedBeforeAllocating() {
+        byte[] lie = java.nio.ByteBuffer.allocate(8).putInt(Integer.MAX_VALUE).putInt(0).array();
+        assertThrows(IOException.class, () -> reader(lie, key).read());
     }
 }

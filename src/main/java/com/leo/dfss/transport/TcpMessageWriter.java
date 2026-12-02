@@ -18,6 +18,12 @@ import java.nio.charset.StandardCharsets;
  *   [M bytes] optional body bytes, where M = bodyLength declared in the header
  * </pre>
  *
+ * After the handshake ({@link #enableEncryption}) each message is instead one sealed block:
+ * <pre>
+ *   [4 bytes] sealedLength
+ *   [N bytes] AES-256-GCM( [4 bytes headerLength][header JSON][body] ), including its 16-byte tag
+ * </pre>
+ *
  * This class is the symmetrical counterpart to {@link TcpMessageReader}.
  */
 public class TcpMessageWriter {
@@ -26,34 +32,11 @@ public class TcpMessageWriter {
 
     private final DataOutputStream out;
 
-    private javax.crypto.Mac mac;   // null until the handshake has established a session key
-    private long sequence;          // number of authenticated messages sent so far
+    private FrameCipher cipher; // null until the handshake has agreed this direction's key
 
-    /** From now on every message carries HMAC-SHA256(sessionKey, sequence | header | body). */
-    public void enableMac(byte[] sessionKey) {
-        this.mac = newMac(sessionKey);
-        this.sequence = 0;
-    }
-
-    static javax.crypto.Mac newMac(byte[] key) {
-        try {
-            javax.crypto.Mac m = javax.crypto.Mac.getInstance("HmacSHA256");
-            m.init(new javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"));
-            return m;
-        } catch (java.security.GeneralSecurityException e) {
-            throw new IllegalStateException("HMAC-SHA256 is required by every Java platform", e);
-        }
-    }
-
-    /** The tag for a message at position {@code sequence}: binds it to its place in the stream. */
-    static byte[] tag(javax.crypto.Mac mac, long sequence, byte[] headerBytes, byte[] body) {
-        mac.reset();
-        mac.update(java.nio.ByteBuffer.allocate(12).putLong(sequence).putInt(headerBytes.length).array());
-        mac.update(headerBytes);
-        if (body != null) {
-            mac.update(body);
-        }
-        return mac.doFinal();
+    /** From now on every message is encrypted and authenticated with this direction's session key. */
+    public void enableEncryption(byte[] sessionKey) {
+        this.cipher = new FrameCipher(sessionKey);
     }
 
     /**
@@ -95,6 +78,18 @@ public class TcpMessageWriter {
                     + TcpMessageReader.MAX_HEADER_BYTES + " byte limit");
         }
 
+        if (cipher != null) {
+            // Sealed: the header (message type included) and body are both encrypted
+            java.nio.ByteBuffer plain = java.nio.ByteBuffer.allocate(4 + headerLength + bodyLength);
+            plain.putInt(headerLength).put(headerBytes);
+            if (bodyLength > 0) plain.put(body);
+            byte[] sealed = cipher.seal(plain.array());
+            out.writeInt(sealed.length);
+            out.write(sealed);
+            out.flush();
+            return;
+        }
+
         // 2) Write 4-byte header length prefix
         out.writeInt(headerLength);
 
@@ -104,11 +99,6 @@ public class TcpMessageWriter {
         // 4) Write optional binary body bytes (if present)
         if (bodyLength > 0) {
             out.write(body);
-        }
-
-        // 4b) With a session key, append the authentication tag
-        if (mac != null) {
-            out.write(tag(mac, sequence++, headerBytes, bodyLength > 0 ? body : null));
         }
 
         // 5) Flush stream to ensure all framed bytes are transmitted
