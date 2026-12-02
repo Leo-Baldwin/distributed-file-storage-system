@@ -15,6 +15,18 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class DfsCliTest {
 
+    // Never pick up a settings file from this machine (e.g. ~/.config/dfs/dfs.env)
+    @org.junit.jupiter.api.BeforeAll
+    static void noSettingsFile() {
+        System.setProperty("dfs.config.file", "none");
+    }
+
+    @org.junit.jupiter.api.AfterAll
+    static void restoreSettingsFile() {
+        System.clearProperty("dfs.config.file");
+    }
+
+
     @TempDir
     Path tempDir;
 
@@ -147,6 +159,32 @@ class DfsCliTest {
             assertTrue(check.contains("0 damaged file(s), 0 damaged snapshot(s)") && check.contains("0 problem(s)"), check);
             int gc = Dfs.run(with.apply(new String[]{"gc", "--dry-run"}));
             assertTrue(gc == 0 || gc == 3, "ran, or declined for now: " + gc);
+        }
+    }
+
+    @Test
+    void inviteThenJoin_andCommandsReadTheWrittenSettings() throws Exception {
+        try (TestCluster cluster = TestCluster.start(tempDir.resolve("cluster"), 1)) {
+            Path pass = Files.writeString(tempDir.resolve("invite-pass"), "usb stick passphrase\n");
+            Path invite = tempDir.resolve("usb/invite.dfs");
+            Files.createDirectories(invite.getParent());
+            assertEquals(0, Dfs.run("invite", "--coordinator", "127.0.0.1:" + cluster.coordinator.getPort(),
+                    "--cluster-token-file", cluster.tokenFile.toString(), "--out", invite.toString(),
+                    "--invite-passphrase-file", pass.toString()));
+            Path etc = tempDir.resolve("new-machine-config");
+            assertEquals(0, Dfs.run("join", invite.toString(), "--role", "client", "--config-dir", etc.toString(),
+                    "--invite-passphrase-file", pass.toString()));
+            assertNotEquals(0, Dfs.run("join", invite.toString(), "--role", "coordinator", "--config-dir",
+                    tempDir.resolve("other").toString(), "--invite-passphrase-file", pass.toString()));
+
+            // No --coordinator or --cluster-token-file: both come from the settings join wrote
+            System.setProperty("dfs.config.file", etc.resolve("dfs.env").toString());
+            try {
+                String out = captureStdout(() -> assertEquals(0, Dfs.run("status")));
+                assertTrue(out.contains("UP"), out);
+            } finally {
+                System.setProperty("dfs.config.file", "none");
+            }
         }
     }
 

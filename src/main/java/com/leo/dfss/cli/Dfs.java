@@ -44,6 +44,8 @@ import java.util.concurrent.Callable;
                 Dfs.Restore.class,
                 Dfs.Forget.class,
                 Dfs.Gc.class,
+                Dfs.Invite.class,
+                Dfs.Join.class,
                 Dfs.Check.class,
                 CommandLine.HelpCommand.class
         })
@@ -56,6 +58,7 @@ public final class Dfs {
     /** Runs the CLI and returns the exit code (separate from main so it can be tested). */
     public static int run(String... args) {
         return new CommandLine(new Dfs())
+                .setDefaultValueProvider(new ConfigFileDefaults()) // settings written by 'dfs join'
                 .setExecutionExceptionHandler((e, cmd, parsed) -> {
                     cmd.getErr().println("error: " + rootMessage(e));
                     return 1;
@@ -669,6 +672,113 @@ public final class Dfs {
                 bad |= !v.problems().isEmpty();
             }
             return bad ? 2 : 0;
+        }
+    }
+
+    @Command(name = "invite", mixinStandardHelpOptions = true,
+            description = "Write an invite file for a new machine (e.g. onto a USB stick): the cluster token and "
+                    + "coordinator addresses, sealed with a passphrase you choose. Never includes your data key.")
+    static final class Invite extends ClientOptions implements Callable<Integer> {
+
+        @Option(names = "--out", required = true, description = "Invite file to write (never overwritten).")
+        Path out;
+
+        @Option(names = "--valid-days", defaultValue = "7", description = "Days until it expires (default ${DEFAULT-VALUE}).")
+        int validDays;
+
+        @Option(names = "--invite-passphrase-file", description = "Read the invite's passphrase from this file "
+                + "instead of asking.")
+        Path invitePassphraseFile;
+
+        @Override
+        public Integer call() throws Exception {
+            if (clusterTokenFile == null) throw new IllegalArgumentException("--cluster-token-file is required");
+            if (validDays < 1 || validDays > 365) throw new IllegalArgumentException("--valid-days must be 1 to 365");
+            List<String> coordinators = coordinatorList(coordinator).stream().map(Object::toString).toList();
+            char[] passphrase = readPassphrase("Passphrase for the invite (you'll type it on the new machine)", true,
+                    invitePassphraseFile);
+            try {
+                com.leo.dfss.crypto.InviteFile.create(out, new com.leo.dfss.crypto.InviteFile.Invite(
+                                com.leo.dfss.crypto.ClusterToken.load(clusterTokenFile), coordinators,
+                                System.currentTimeMillis() + validDays * 86_400_000L),
+                        passphrase, com.leo.dfss.crypto.KeyFile.Argon2Settings.DEFAULT);
+            } finally {
+                java.util.Arrays.fill(passphrase, ' ');
+            }
+            System.err.println("Invite written to " + out + " (valid for " + validDays + " day(s)). On the new machine: "
+                    + "dfs join " + out.getFileName());
+            return 0;
+        }
+    }
+
+    @Command(name = "join", mixinStandardHelpOptions = true,
+            description = "Set this machine up from an invite: as a storage node (with a service file) or as a "
+                    + "client that backs up and restores.")
+    static final class Join implements Callable<Integer> {
+
+        @Parameters(paramLabel = "INVITE", description = "The invite file from 'dfs invite'.")
+        Path invite;
+
+        @Option(names = "--role", defaultValue = "node", description = "node or client (default ${DEFAULT-VALUE}).")
+        String role;
+
+        @Option(names = "--config-dir", description = "Where to write settings (default /etc/dfs as root, "
+                + "else ~/.config/dfs).")
+        Path configDir;
+
+        @Option(names = "--data-dir", description = "node: where to store chunks.") Path dataDir;
+        @Option(names = "--port", description = "node: port for chunk traffic.") Integer port;
+        @Option(names = "--failure-domain", description = "node: what it fails together with (default: host name).")
+        String failureDomain;
+        @Option(names = "--advertise-host", description = "node: the address others should use to reach it.")
+        String advertiseHost;
+        @Option(names = "--install-service", description = "node, on Linux as root: install and start the service now.")
+        boolean installService;
+        @Option(names = "--invite-passphrase-file", description = "Read the invite's passphrase from this file.")
+        Path invitePassphraseFile;
+
+        @Override
+        public Integer call() throws Exception {
+            if ("coordinator".equals(role)) {
+                throw new IllegalArgumentException("Coordinators are listed when they start (--coordinators), so one "
+                        + "can't join on its own yet: restart every coordinator with the new list (see the README)");
+            }
+            com.leo.dfss.deploy.Joiner.Role r = switch (role) {
+                case "node" -> com.leo.dfss.deploy.Joiner.Role.NODE;
+                case "client" -> com.leo.dfss.deploy.Joiner.Role.CLIENT;
+                default -> throw new IllegalArgumentException("--role must be node or client");
+            };
+            Path dir = configDir != null ? configDir : "root".equals(System.getProperty("user.name"))
+                    ? Path.of("/etc/dfs") : Path.of(System.getProperty("user.home"), ".config", "dfs");
+            char[] passphrase = readPassphrase("Passphrase for " + invite, false, invitePassphraseFile);
+            com.leo.dfss.crypto.InviteFile.Invite inv;
+            try {
+                inv = com.leo.dfss.crypto.InviteFile.open(invite, passphrase);
+            } catch (com.leo.dfss.crypto.KeyFile.WrongPassphraseException e) {
+                throw new IllegalArgumentException("Wrong passphrase for " + invite);
+            } finally {
+                java.util.Arrays.fill(passphrase, ' ');
+            }
+            com.leo.dfss.deploy.Joiner.Result result = com.leo.dfss.deploy.Joiner.join(inv,
+                    new com.leo.dfss.deploy.Joiner.Request(r, dir, dataDir, port, failureDomain, advertiseHost,
+                            com.leo.dfss.deploy.Joiner.launchCommand()));
+            System.err.println("Joined: the cluster's leader is " + result.leader() + ". Settings: " + result.settingsFile());
+            if (result.serviceFile() != null) {
+                if (installService) {
+                    com.leo.dfss.deploy.Joiner.installService(result.serviceFile());
+                    System.err.println("The storage node service is installed and running.");
+                } else {
+                    System.err.println("Start the node with: DFS_CONFIG_FILE=" + result.settingsFile() + " dfs node");
+                    System.err.println("Or, on Linux as root, install it as a service: cp " + result.serviceFile()
+                            + " /etc/systemd/system/ && systemctl enable --now dfs-node");
+                }
+            } else {
+                System.err.println("This machine can now back up and restore (copy your key file here too, or "
+                        + "recreate it from your recovery key). Commands read " + result.settingsFile()
+                        + (dir.equals(Path.of(System.getProperty("user.home"), ".config", "dfs")) || dir.equals(Path.of("/etc/dfs"))
+                        ? " automatically." : " when DFS_CONFIG_FILE points at it."));
+            }
+            return 0;
         }
     }
 
