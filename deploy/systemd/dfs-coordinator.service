@@ -1,0 +1,19 @@
+# A coordinator. Settings in /etc/dfs/coordinator.env, e.g.:
+#   DFS_DATA_DIR=/var/lib/dfs/coordinator
+#   DFS_CLUSTER_TOKEN_FILE=/etc/dfs/cluster.token     (readable by the dfs user)
+#   DFS_COORDINATORS=host-a:9000,host-b:9000,host-c:9000
+#   DFS_ADVERTISE=host-a:9000
+[Unit]
+Description=DFS coordinator
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/dfs/coordinator.env
+ExecStart=/opt/dfs/bin/dfs coordinator
+User=dfs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

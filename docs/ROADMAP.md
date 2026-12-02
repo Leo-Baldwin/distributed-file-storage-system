@@ -25,7 +25,7 @@ The dissertation version is preserved at the tag [`v1.0-dissertation`](https://g
 | 4 | Encryption and access control | ✅ Done |
 | 5 | Decentralised coordinator (recovery, then Raft) | ✅ Manual recovery (with Phase 4); automatic failover on a from-scratch Raft |
 | 6 | Backup workflow | ✅ Snapshots with content-defined chunking, restore, retention, garbage collection, check, systemd units ([guide](BACKUPS.md)) |
-| 7 | Deployment and joining new hosts | Planned |
+| 7 | Deployment and joining new hosts | ✅ Built-in encryption of every connection (forward secrecy), `dfs invite`/`join`, packaged download with installer and systemd units ([guide](DEPLOYMENT.md)). Not yet run on Linux hardware |
 | 8 | Dashboard and demo | Planned |
 | 9 | Optional: distributed processing, S3 API | Optional |
 

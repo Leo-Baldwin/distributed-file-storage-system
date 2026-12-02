@@ -54,10 +54,12 @@ class JoinTest {
 
         assertEquals(java.util.Set.of(java.nio.file.attribute.PosixFilePermission.OWNER_READ,
                 java.nio.file.attribute.PosixFilePermission.OWNER_WRITE), Files.getPosixFilePermissions(r.tokenFile()));
-        assertTrue(Files.readString(r.serviceFile()).contains("EnvironmentFile=" + r.settingsFile()));
+        assertTrue(Files.readString(r.serviceFile()).contains("EnvironmentFile=" + r.nodeSettingsFile()));
+        assertFalse(settings(r.settingsFile()).containsKey("DFS_DATA_DIR"),
+                "the shared settings leave room for a coordinator on the same machine");
 
         // Start a node purely from what join wrote
-        Map<String, String> s = settings(r.settingsFile());
+        Map<String, String> s = settings(r.nodeSettingsFile());
         HostPort c = HostPort.parse(s.get("DFS_COORDINATOR"));
         NodeConfig config = new NodeConfig(Integer.parseInt(s.get("DFS_PORT")), Path.of(s.get("DFS_DATA_DIR")), null,
                 c.host(), c.port(), s.get("DFS_FAILURE_DOMAIN"), TestCluster.FAST_HEARTBEAT_MS, 0, Long.MAX_VALUE, 0,

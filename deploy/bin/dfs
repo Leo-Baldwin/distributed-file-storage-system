@@ -1,0 +1,16 @@
+#!/bin/sh
+# Runs dfs with Java 21 or newer: $JAVA_HOME/bin/java if set, else java on the PATH.
+# Works when called through a symbolic link (e.g. /usr/local/bin/dfs -> /opt/dfs/bin/dfs).
+p=$0
+while [ -h "$p" ]; do
+  l=$(readlink "$p")
+  case $l in /*) p=$l ;; *) p=$(dirname "$p")/$l ;; esac
+done
+HERE=$(cd "$(dirname "$p")/.." && pwd -P)
+JAVA=java
+[ -n "${JAVA_HOME:-}" ] && JAVA="$JAVA_HOME/bin/java"
+if ! command -v "$JAVA" >/dev/null 2>&1; then
+  echo "dfs needs Java 21 or newer: install it (e.g. 'sudo apt install openjdk-21-jre-headless') or set JAVA_HOME" >&2
+  exit 127
+fi
+exec "$JAVA" -jar "$HERE/lib/dfs.jar" "$@"

@@ -13,8 +13,11 @@ import java.util.List;
 
 /**
  * Sets a machine up from an invite: checks the cluster is reachable, then writes the cluster token,
- * a settings file ({@code dfs.env}, read by the {@code dfs} command and by systemd), and for a
- * storage node a systemd service file. Nothing is overwritten: joining twice is refused.
+ * the shared settings ({@code dfs.env}: coordinators and token, read by the {@code dfs} command),
+ * and for a storage node its own settings ({@code node.env}: shared plus node settings, so a
+ * coordinator on the same machine can have its own) and a systemd service file. If the system user
+ * {@code dfs} exists (created by the installer) and this runs as root, the service runs as that
+ * user and is given the token and data folder. Nothing is overwritten: joining twice is refused.
  */
 public final class Joiner {
 
@@ -26,7 +29,7 @@ public final class Joiner {
     }
 
     /** What was written. */
-    public record Result(Path tokenFile, Path settingsFile, Path serviceFile, HostPort leader) {
+    public record Result(Path tokenFile, Path settingsFile, Path nodeSettingsFile, Path serviceFile, HostPort leader) {
     }
 
     private Joiner() {
@@ -47,8 +50,9 @@ public final class Joiner {
         Files.createDirectories(dir);
         Path token = dir.resolve("cluster.token");
         Path settings = dir.resolve("dfs.env");
+        Path nodeSettings = r.role() == Role.NODE ? dir.resolve("node.env") : null;
         Path service = r.role() == Role.NODE ? dir.resolve("dfs-node.service") : null;
-        for (Path p : new Path[]{token, settings, service}) {
+        for (Path p : new Path[]{token, settings, nodeSettings, service}) {
             if (p != null && Files.exists(p)) {
                 throw new IOException(p + " already exists: this machine has joined already (remove it to join again)");
             }
@@ -58,23 +62,49 @@ public final class Joiner {
         StringBuilder env = new StringBuilder("# Written by 'dfs join'. Read by the dfs command and the systemd units.\n");
         env.append("DFS_COORDINATOR=").append(String.join(",", invite.coordinators())).append('\n');
         env.append("DFS_CLUSTER_TOKEN_FILE=").append(quote(token.toString())).append('\n');
-        if (r.role() == Role.NODE) {
-            if (r.dataDir() != null) env.append("DFS_DATA_DIR=").append(quote(r.dataDir().toAbsolutePath().toString())).append('\n');
-            if (r.port() != null) env.append("DFS_PORT=").append(r.port()).append('\n');
-            if (r.failureDomain() != null) env.append("DFS_FAILURE_DOMAIN=").append(quote(r.failureDomain())).append('\n');
-            if (r.advertiseHost() != null) env.append("DFS_ADVERTISE_HOST=").append(quote(r.advertiseHost())).append('\n');
-        }
         Files.writeString(settings, env.toString(), StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW);
 
-        if (service != null) {
-            Files.writeString(service, nodeUnit(settings, r.launchCommand()), StandardCharsets.UTF_8,
-                    java.nio.file.StandardOpenOption.CREATE_NEW);
+        java.nio.file.attribute.UserPrincipal serviceUser = asRoot() ? systemUser("dfs") : null;
+        if (r.role() == Role.NODE) {
+            Path data = (r.dataDir() != null ? r.dataDir() : defaultNodeDataDir()).toAbsolutePath();
+            StringBuilder node = new StringBuilder(env).append("# The storage node's own settings\n");
+            node.append("DFS_DATA_DIR=").append(quote(data.toString())).append('\n');
+            if (r.port() != null) node.append("DFS_PORT=").append(r.port()).append('\n');
+            if (r.failureDomain() != null) node.append("DFS_FAILURE_DOMAIN=").append(quote(r.failureDomain())).append('\n');
+            if (r.advertiseHost() != null) node.append("DFS_ADVERTISE_HOST=").append(quote(r.advertiseHost())).append('\n');
+            Files.writeString(nodeSettings, node.toString(), StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW);
+            Files.writeString(service, nodeUnit(nodeSettings, r.launchCommand(), serviceUser != null ? "dfs" : null),
+                    StandardCharsets.UTF_8, java.nio.file.StandardOpenOption.CREATE_NEW);
+            if (serviceUser != null) {
+                Files.createDirectories(data);
+                Files.setOwner(data, serviceUser);
+                Files.setOwner(token, serviceUser); // the service must read it; still 0600
+            }
         }
-        return new Result(token, settings, service, leader);
+        return new Result(token, settings, nodeSettings, service, leader);
+    }
+
+    private static boolean asRoot() {
+        return "root".equals(System.getProperty("user.name"));
+    }
+
+    /** @return the named system user, or null if there is none */
+    private static java.nio.file.attribute.UserPrincipal systemUser(String name) {
+        try {
+            return java.nio.file.FileSystems.getDefault().getUserPrincipalLookupService().lookupPrincipalByName(name);
+        } catch (IOException | UnsupportedOperationException e) {
+            return null;
+        }
+    }
+
+    /** Where a node keeps its chunks unless told otherwise: an absolute path, never the current folder. */
+    static Path defaultNodeDataDir() {
+        return asRoot() ? Path.of("/var/lib/dfs/node")
+                : Path.of(System.getProperty("user.home"), ".local", "share", "dfs", "node");
     }
 
     /** A systemd unit that runs this machine's storage node, restarting it if it stops. */
-    static String nodeUnit(Path settings, String launchCommand) {
+    static String nodeUnit(Path settings, String launchCommand, String user) {
         return """
                 [Unit]
                 Description=DFS storage node
@@ -84,12 +114,12 @@ public final class Joiner {
                 [Service]
                 EnvironmentFile=%s
                 ExecStart=%s node
-                Restart=always
+                %sRestart=always
                 RestartSec=5
 
                 [Install]
                 WantedBy=multi-user.target
-                """.formatted(settings, launchCommand);
+                """.formatted(settings, launchCommand, user == null ? "" : "User=" + user + "\n");
     }
 
     /** @return how this program was started, for the service file ({@code java -jar <this jar>}) */

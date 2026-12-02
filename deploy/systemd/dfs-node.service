@@ -1,0 +1,15 @@
+# A storage node. 'dfs join --role node' writes /etc/dfs/node.env (and its own copy of this unit).
+[Unit]
+Description=DFS storage node
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+EnvironmentFile=/etc/dfs/node.env
+ExecStart=/opt/dfs/bin/dfs node
+User=dfs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

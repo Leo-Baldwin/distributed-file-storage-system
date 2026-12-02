@@ -130,9 +130,10 @@ public final class Dfs {
                 defaultValue = "${env:DFS_ADVERTISE}")
         String advertise;
 
-        @Option(names = "--rejoin",
+        @Option(names = "--rejoin", defaultValue = "${env:DFS_REJOIN:-false}",
                 description = "This coordinator replaces one whose data was lost (start it with an empty --data-dir): "
-                        + "it won't vote until the leader has caught it up.")
+                        + "it won't vote until the leader has caught it up. Harmless once it has its data back "
+                        + "(env DFS_REJOIN).")
         boolean rejoin;
 
         @Option(names = "--gc-grace-seconds",
@@ -768,7 +769,7 @@ public final class Dfs {
                     com.leo.dfss.deploy.Joiner.installService(result.serviceFile());
                     System.err.println("The storage node service is installed and running.");
                 } else {
-                    System.err.println("Start the node with: DFS_CONFIG_FILE=" + result.settingsFile() + " dfs node");
+                    System.err.println("Start the node with: DFS_CONFIG_FILE=" + result.nodeSettingsFile() + " dfs node");
                     System.err.println("Or, on Linux as root, install it as a service: cp " + result.serviceFile()
                             + " /etc/systemd/system/ && systemctl enable --now dfs-node");
                 }

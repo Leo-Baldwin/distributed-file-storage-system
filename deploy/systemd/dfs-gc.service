@@ -7,7 +7,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-EnvironmentFile=/etc/dfs/backup.env
-ExecStart=/usr/bin/java -jar /opt/dfs/dfs.jar gc
+EnvironmentFile=/etc/dfs/dfs.env
+ExecStart=/opt/dfs/bin/dfs gc
 # Exit code 3 means "declined for now" (e.g. just after a coordinator change): not a failure
 SuccessExitStatus=3

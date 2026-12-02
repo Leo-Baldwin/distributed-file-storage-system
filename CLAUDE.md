@@ -90,6 +90,7 @@ For a manual multi-process run, use non-default ports (for example 19000 and 191
   - refuse without a complete view or within one grace period of becoming leader
 
   Mutation-check any change against `GarbageCollectionTest`.
+- **Deployment (Phase 7):** `crypto/InviteFile` (a passphrase-sealed token and coordinator list, with expiry) and `deploy/Joiner` (writes `cluster.token`, `dfs.env` shared settings, and for a node `node.env` plus a service file). `cli/ConfigFileDefaults` lets every command read `DFS_*` settings from a file (flags, then env, then file, then defaults). **Tests must set the system property `dfs.config.file=none`** when running `Dfs.run`, so a settings file on the developer's machine can't leak in. Packaging: `scripts/package.sh`, `deploy/` (launcher, `install.sh`, systemd units). systemd and `install.sh` can't run on macOS: don't claim they're tested.
 - **Capturing stdout in tests:** in-process nodes print from their own threads, so capture by thread (see `DfsCliTest.captureStdout`), not with a bare `System.setOut`.
 - **Every phase gets an independent review** (a fresh agent reading the phase's commits) before the phase is called done; fix its findings in follow-up commits. It found a real durability bug in Phase 2.
 - Keep the existing code style: Javadoc on public classes and methods, comments that explain *why*.

@@ -75,8 +75,8 @@ to run at any time:
 ## Scheduled backups (Linux, systemd)
 
 `deploy/systemd/` has units for a daily backup of a folder (followed by `forget` with
-7 daily / 4 weekly / 6 monthly) and a weekly `gc`. Put the jar at `/opt/dfs/dfs.jar` and the
-settings in `/etc/dfs/backup.env`:
+7 daily / 4 weekly / 6 monthly) and a weekly `gc`. Install with the download's `install.sh` (see [DEPLOYMENT.md](DEPLOYMENT.md)) and put the settings
+in `/etc/dfs/dfs.env` (`dfs join --role client` writes the first two lines):
 
 ```bash
 DFS_COORDINATOR=host-a:9000,host-b:9000,host-c:9000

@@ -357,6 +357,8 @@ Copies are never placed twice in the same failure domain, which defaults to the 
 
 For nodes on other machines, add `--coordinator <host>:9000`. If clients should reach a node at a different address than the one it uses to connect to the Coordinator, add `--advertise-host`.
 
+**Installing on your machines.** `scripts/package.sh` builds `target/dfs-<version>.tar.gz` (the program, a `dfs` command, systemd services and an installer). On a Linux machine with systemd: `sudo ./install.sh`, then `dfs join <invite>`. Make the invite on any machine already in the cluster with `dfs invite`: a passphrase-sealed file carrying the cluster token and coordinator addresses (never your data key), which expires after 7 days. **[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** walks through a first cluster. `scripts/join-drill.sh` runs that path with real processes from the package.
+
 **Several coordinators (automatic failover).** Run a coordinator on three (or five) machines. Each keeps a full copy of the catalog, kept identical by Raft (a from-scratch implementation in `raft/`). One is elected leader, and if it fails another takes over within about a second, without manual action. A majority must be up, so with three coordinators one can fail at any time:
 ```bash
 # on each of host-a, host-b, host-c (with its own --advertise)
@@ -456,6 +458,7 @@ Every setting can be passed as a flag or as an environment variable. A flag wins
 | This coordinator's address in that list | `coordinator --advertise` | `DFS_ADVERTISE` | |
 | Replacing a coordinator whose data was lost | `coordinator --rejoin` | | off |
 | Garbage collection grace period | `coordinator --gc-grace-seconds` | `DFS_GC_GRACE_SECONDS` | `21600` (6 h) |
+| Settings file (any `DFS_*` above) | | `DFS_CONFIG_FILE` | `~/.config/dfs/dfs.env`, then `/etc/dfs/dfs.env` |
 | Address clients use to reach a node | `node --advertise-host` | `DFS_ADVERTISE_HOST` | the address the node connects from |
 | Failure domain | `node --failure-domain` | `DFS_FAILURE_DOMAIN` | the machine's host name |
 | Storage quota | `node --quota-gb` | `DFS_QUOTA_GB` | `0` (the whole disk) |
