@@ -166,6 +166,7 @@ public final class MetadataStore implements AutoCloseable {
                     PRIMARY KEY (snapshot_id, role, idx)
                 )""");
         st.execute("CREATE INDEX IF NOT EXISTS snapshot_chunks_by_hash ON snapshot_chunks(hash)");
+        addColumnIfMissing(st, "snapshots", "forget_verifier", "TEXT");
         // Snapshots that were forgotten: never re-added (e.g. by merging an older catalog backup)
         st.execute("CREATE TABLE IF NOT EXISTS forgotten_snapshots (snapshot_id TEXT PRIMARY KEY)");
         // How far through the replicated log this catalog is (one row)
@@ -677,7 +678,8 @@ public final class MetadataStore implements AutoCloseable {
                 && s.manifestHashes() != null && !s.manifestHashes().isEmpty() && s.dataHashes() != null
                 && s.manifestHashes().size() + s.dataHashes().size() <= MAX_SNAPSHOT_CHUNKS
                 && s.manifestHashes().stream().allMatch(ChunkHashes::isValid)
-                && s.dataHashes().stream().allMatch(ChunkHashes::isValid);
+                && s.dataHashes().stream().allMatch(ChunkHashes::isValid)
+                && (s.forgetVerifier() == null || s.forgetVerifier().matches("[0-9a-f]{64}"));
     }
 
     /** @return false if a snapshot with that ID already exists, or was forgotten (it stays gone) */
@@ -689,12 +691,14 @@ public final class MetadataStore implements AutoCloseable {
             }
         }
         try (PreparedStatement ps = db.prepareStatement(
-                "INSERT OR IGNORE INTO snapshots (snapshot_id, created_ms, label, manifest_mac, copies) VALUES (?, ?, ?, ?, ?)")) {
+                "INSERT OR IGNORE INTO snapshots (snapshot_id, created_ms, label, manifest_mac, copies, forget_verifier) "
+                        + "VALUES (?, ?, ?, ?, ?, ?)")) {
             ps.setString(1, s.snapshotId());
             ps.setLong(2, s.createdEpochMs());
             ps.setString(3, s.label());
             ps.setString(4, s.manifestMac());
             ps.setInt(5, s.copies());
+            ps.setString(6, s.forgetVerifier());
             if (ps.executeUpdate() == 0) {
                 return false;
             }
@@ -783,11 +787,13 @@ public final class MetadataStore implements AutoCloseable {
                 }
             }
             try (ResultSet rs = st.executeQuery(
-                    "SELECT snapshot_id, created_ms, label, manifest_mac, copies FROM snapshots ORDER BY created_ms, snapshot_id")) {
+                    "SELECT snapshot_id, created_ms, label, manifest_mac, copies, forget_verifier FROM snapshots "
+                            + "ORDER BY created_ms, snapshot_id")) {
                 while (rs.next()) {
                     String id = rs.getString(1);
                     out.add(new CatalogSnapshot.SnapshotEntry(id, rs.getLong(2), rs.getString(3), rs.getString(4),
-                            rs.getInt(5), manifest.getOrDefault(id, List.of()), data.getOrDefault(id, List.of())));
+                            rs.getInt(5), manifest.getOrDefault(id, List.of()), data.getOrDefault(id, List.of()),
+                            rs.getString(6)));
                 }
             }
             return out;
@@ -799,7 +805,7 @@ public final class MetadataStore implements AutoCloseable {
     /** @return one snapshot with its chunk lists, if present */
     public synchronized Optional<CatalogSnapshot.SnapshotEntry> getSnapshot(String snapshotId) {
         try (PreparedStatement ps = db.prepareStatement(
-                "SELECT created_ms, label, manifest_mac, copies FROM snapshots WHERE snapshot_id = ?")) {
+                "SELECT created_ms, label, manifest_mac, copies, forget_verifier FROM snapshots WHERE snapshot_id = ?")) {
             ps.setString(1, snapshotId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) return Optional.empty();
@@ -812,7 +818,7 @@ public final class MetadataStore implements AutoCloseable {
                     }
                 }
                 return Optional.of(new CatalogSnapshot.SnapshotEntry(snapshotId, rs.getLong(1), rs.getString(2),
-                        rs.getString(3), rs.getInt(4), lists.get(0), lists.get(1)));
+                        rs.getString(3), rs.getInt(4), lists.get(0), lists.get(1), rs.getString(5)));
             }
         } catch (SQLException e) {
             throw new MetadataException("getSnapshot", e);

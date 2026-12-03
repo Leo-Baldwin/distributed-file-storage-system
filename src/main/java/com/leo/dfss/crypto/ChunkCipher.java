@@ -132,6 +132,30 @@ public final class ChunkCipher {
         }
     }
 
+    /**
+     * The secret that proves a request to forget this snapshot comes from a data key holder. Only
+     * its hash ({@link #verifierOf}) is stored with the snapshot, so the coordinator can check a
+     * proof without being able to make one.
+     */
+    public String forgetProof(String snapshotId) {
+        try {
+            return java.util.HexFormat.of().formatHex(Hkdf.hmac(keys.forgetKey(),
+                    ("dfs-forget-v1|" + snapshotId).getBytes(StandardCharsets.UTF_8)));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** @return the lock stored with a snapshot: the SHA-256 of its forget proof, as hex */
+    public static String verifierOf(String proofHex) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(java.util.HexFormat.of().parseHex(proofHex)));
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     /** Constant-time check of a snapshot tag. */
     public boolean verifySnapshot(String expectedHex, String snapshotId, long createdEpochMs, String label, int copies,
                                   java.util.List<String> manifestHashes) {

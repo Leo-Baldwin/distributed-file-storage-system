@@ -87,4 +87,53 @@ class JoinTest {
         assertThrows(IOException.class, () -> Joiner.join(invite(coordinator),
                 new Joiner.Request(Joiner.Role.CLIENT, etc, null, null, null, null, "java")));
     }
+
+    @Test
+    void settingsValuesWithSpacesQuotesAndBackslashes_surviveTheRoundTrip() throws Exception {
+        java.lang.reflect.Method quote = Joiner.class.getDeclaredMethod("quote", String.class);
+        quote.setAccessible(true);
+        Path f = tempDir.resolve("tricky.env");
+        String[] values = {"/srv/my data", "say \"hi\"", "C:\\dir\\", "end\\\"", "plain"};
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < values.length; i++) sb.append("K").append(i).append('=').append(quote.invoke(null, values[i])).append('\n');
+        Files.writeString(f, sb.toString());
+        Map<String, String> back = settings(f);
+        for (int i = 0; i < values.length; i++) assertEquals(values[i], back.get("K" + i));
+    }
+
+    @Test
+    void aCoordinatorMachine_canAlsoJoinAsANode_withTheSameToken_butNotAnotherClusters() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        String coordinator = "127.0.0.1:" + cluster.coordinator.getPort();
+        Path etc = Files.createDirectories(tempDir.resolve("etc"));
+        cluster.token.save(etc.resolve("cluster.token")); // as set up for its coordinator
+        Joiner.Result r = Joiner.join(invite(coordinator), new Joiner.Request(Joiner.Role.NODE, etc,
+                tempDir.resolve("data"), 0, null, null, "/opt/dfs/bin/dfs"));
+        assertTrue(Files.exists(r.nodeSettingsFile()));
+
+        Path other = Files.createDirectories(tempDir.resolve("other"));
+        com.leo.dfss.crypto.ClusterToken.generate().save(other.resolve("cluster.token"));
+        IOException e = assertThrows(IOException.class, () -> Joiner.join(invite(coordinator),
+                new Joiner.Request(Joiner.Role.NODE, other, tempDir.resolve("d2"), 0, null, null, "/opt/dfs/bin/dfs")));
+        assertTrue(e.getMessage().contains("different cluster"), e.getMessage());
+    }
+
+    @Test
+    void aJoinThatFailsPartWay_leavesNothingBehind_andUnsafePathsAreRefusedUpFront() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        String coordinator = "127.0.0.1:" + cluster.coordinator.getPort();
+        Path etc = tempDir.resolve("etc");
+        Files.createDirectories(etc.resolve("dfs-node.service").resolve("in-the-way")); // writing the unit will fail
+        assertThrows(IOException.class, () -> Joiner.join(invite(coordinator), new Joiner.Request(Joiner.Role.NODE, etc,
+                tempDir.resolve("data"), 0, null, null, "/opt/dfs/bin/dfs")));
+        assertFalse(Files.exists(etc.resolve("cluster.token")));
+        assertFalse(Files.exists(etc.resolve("dfs.env")));
+        assertFalse(Files.exists(etc.resolve("node.env")));
+
+        Path spaced = tempDir.resolve("my config");
+        IOException e = assertThrows(IOException.class, () -> Joiner.join(invite(coordinator),
+                new Joiner.Request(Joiner.Role.NODE, spaced, tempDir.resolve("d"), 0, null, null, "/opt/dfs/bin/dfs")));
+        assertTrue(e.getMessage().contains("service file"), e.getMessage());
+        assertFalse(Files.exists(spaced), "refused before writing anything");
+    }
 }

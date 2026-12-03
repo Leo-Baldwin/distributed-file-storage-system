@@ -27,8 +27,14 @@ final class ConfigFileDefaults implements CommandLine.IDefaultValueProvider {
 
     private final Map<String, String> values;
 
+    /** @throws IllegalStateException if a settings file was named explicitly but can't be read */
     ConfigFileDefaults() {
         Path file = locate();
+        boolean explicit = System.getProperty("dfs.config.file") != null || System.getenv("DFS_CONFIG_FILE") != null;
+        if (file != null && explicit && !Files.isReadable(file)) {
+            // A service started with only DFS_CONFIG_FILE must not quietly run on built-in defaults
+            throw new IllegalStateException("Settings file " + file + " (DFS_CONFIG_FILE) doesn't exist or can't be read");
+        }
         this.values = file == null ? Map.of() : load(file);
     }
 
@@ -54,7 +60,9 @@ final class ConfigFileDefaults implements CommandLine.IDefaultValueProvider {
                 int eq = l.indexOf('=');
                 if (l.isEmpty() || l.startsWith("#") || eq <= 0) continue;
                 String v = l.substring(eq + 1).strip();
-                if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) v = v.substring(1, v.length() - 1);
+                if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+                    v = v.substring(1, v.length() - 1).replace("\\\"", "\"").replace("\\\\", "\\");
+                }
                 out.put(l.substring(0, eq).strip(), v);
             }
         } catch (IOException e) {

@@ -21,6 +21,7 @@ public final class DataKeys {
     private final byte[] nameKey;
     private final byte[] manifestKey;
     private final byte[] chunkingSeed;
+    private final byte[] forgetKey;
 
     public DataKeys(byte[] masterKey) {
         if (masterKey == null || masterKey.length != MASTER_KEY_BYTES) {
@@ -32,6 +33,7 @@ public final class DataKeys {
         this.nameKey = derive("dfs name encryption v1");
         this.manifestKey = derive("dfs manifest authentication v1");
         this.chunkingSeed = derive("dfs content chunking v1");
+        this.forgetKey = derive("dfs snapshot forget v1");
     }
 
     /** @return a fresh random master key */
@@ -60,6 +62,10 @@ public final class DataKeys {
 
     byte[] nameKey() {
         return nameKey;
+    }
+
+    byte[] forgetKey() {
+        return forgetKey;
     }
 
     byte[] manifestKey() {
@@ -93,5 +99,6 @@ public final class DataKeys {
         Arrays.fill(nameKey, (byte) 0);
         Arrays.fill(manifestKey, (byte) 0);
         Arrays.fill(chunkingSeed, (byte) 0);
+        Arrays.fill(forgetKey, (byte) 0);
     }
 }

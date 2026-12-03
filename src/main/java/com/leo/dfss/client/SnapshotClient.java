@@ -145,7 +145,9 @@ public final class SnapshotClient {
         int n = 0;
         for (int from = 0; from < snapshotIds.size(); from += 1_000) {
             n += CoordinatorClient.call(config, "SNAPSHOTS_FORGET_REQUEST",
-                    new com.leo.dfss.protocol.SnapshotsForgetRequest(snapshotIds.subList(from, Math.min(snapshotIds.size(), from + 1_000))),
+                    new com.leo.dfss.protocol.SnapshotsForgetRequest(snapshotIds.subList(from, Math.min(snapshotIds.size(), from + 1_000)),
+                            snapshotIds.subList(from, Math.min(snapshotIds.size(), from + 1_000)).stream()
+                                    .map(cipher::forgetProof).toList()),
                     null, "SNAPSHOTS_FORGET_RESPONSE", com.leo.dfss.protocol.SnapshotsForgetResponse.class).value().forgotten();
         }
         return n;

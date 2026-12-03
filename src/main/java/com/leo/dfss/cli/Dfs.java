@@ -57,8 +57,15 @@ public final class Dfs {
 
     /** Runs the CLI and returns the exit code (separate from main so it can be tested). */
     public static int run(String... args) {
+        ConfigFileDefaults settings;
+        try {
+            settings = new ConfigFileDefaults();
+        } catch (IllegalStateException e) {
+            System.err.println("error: " + e.getMessage());
+            return 1;
+        }
         return new CommandLine(new Dfs())
-                .setDefaultValueProvider(new ConfigFileDefaults()) // settings written by 'dfs join'
+                .setDefaultValueProvider(settings) // settings written by 'dfs join'
                 .setExecutionExceptionHandler((e, cmd, parsed) -> {
                     cmd.getErr().println("error: " + rootMessage(e));
                     return 1;
@@ -255,18 +262,27 @@ public final class Dfs {
      * the terminal. Files and the environment variable are for scheduled jobs.
      */
     static char[] readPassphrase(String prompt, boolean confirm, Path passphraseFile) throws java.io.IOException {
+        return readPassphrase(prompt, confirm, passphraseFile, "DFS_PASSPHRASE");
+    }
+
+    /**
+     * @param envVar the environment variable that may hold it. Invites use their own: they travel
+     *               on USB sticks, so must never be sealed with the data key's passphrase by accident.
+     */
+    static char[] readPassphrase(String prompt, boolean confirm, Path passphraseFile, String envVar)
+            throws java.io.IOException {
         if (passphraseFile != null) {
             com.leo.dfss.crypto.SecretFiles.warnIfExposed(passphraseFile);
             String line = java.nio.file.Files.readAllLines(passphraseFile).stream().findFirst().orElse("");
             return line.strip().toCharArray();
         }
-        String fromEnv = System.getenv("DFS_PASSPHRASE");
+        String fromEnv = System.getenv(envVar);
         if (fromEnv != null && !fromEnv.isEmpty()) {
             return fromEnv.toCharArray();
         }
         java.io.Console console = System.console();
         if (console == null) {
-            throw new IllegalStateException("No terminal to ask for the passphrase; set DFS_PASSPHRASE");
+            throw new IllegalStateException("No terminal to ask for the passphrase; set " + envVar);
         }
         char[] first = console.readPassword("%s: ", prompt);
         if (confirm) {
@@ -705,8 +721,14 @@ public final class Dfs {
             if (clusterTokenFile == null) throw new IllegalArgumentException("--cluster-token-file is required");
             if (validDays < 1 || validDays > 365) throw new IllegalArgumentException("--valid-days must be 1 to 365");
             List<String> coordinators = coordinatorList(coordinator).stream().map(Object::toString).toList();
-            char[] passphrase = readPassphrase("Passphrase for the invite (you'll type it on the new machine)", true,
-                    invitePassphraseFile);
+            char[] passphrase = readPassphrase("Passphrase for the invite, at least 12 characters (you'll type it on "
+                    + "the new machine)", true, invitePassphraseFile, "DFS_INVITE_PASSPHRASE");
+            if (passphrase.length < com.leo.dfss.crypto.InviteFile.MIN_PASSPHRASE_CHARS) {
+                java.util.Arrays.fill(passphrase, ' ');
+                throw new IllegalArgumentException("The invite's passphrase must be at least "
+                        + com.leo.dfss.crypto.InviteFile.MIN_PASSPHRASE_CHARS + " characters: a lost invite can be "
+                        + "attacked offline, and it carries the cluster token");
+            }
             try {
                 com.leo.dfss.crypto.InviteFile.create(out, new com.leo.dfss.crypto.InviteFile.Invite(
                                 com.leo.dfss.crypto.ClusterToken.load(clusterTokenFile), coordinators,
@@ -760,7 +782,7 @@ public final class Dfs {
             };
             Path dir = configDir != null ? configDir : "root".equals(System.getProperty("user.name"))
                     ? Path.of("/etc/dfs") : Path.of(System.getProperty("user.home"), ".config", "dfs");
-            char[] passphrase = readPassphrase("Passphrase for " + invite, false, invitePassphraseFile);
+            char[] passphrase = readPassphrase("Passphrase for " + invite, false, invitePassphraseFile, "DFS_INVITE_PASSPHRASE");
             com.leo.dfss.crypto.InviteFile.Invite inv;
             try {
                 inv = com.leo.dfss.crypto.InviteFile.open(invite, passphrase);

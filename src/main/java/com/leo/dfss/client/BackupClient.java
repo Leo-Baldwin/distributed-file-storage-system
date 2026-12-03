@@ -221,7 +221,8 @@ public final class BackupClient {
             long created = System.currentTimeMillis();
             String label = cipher.encryptName(labelPlain);
             String mac = cipher.snapshotMac(id, created, label, copies, manifestHashes);
-            commit(new SnapshotCommitRequest(id, created, label, mac, copies, manifestHashes.size()),
+            commit(new SnapshotCommitRequest(id, created, label, mac, copies, manifestHashes.size(),
+                            ChunkCipher.verifierOf(cipher.forgetProof(id))),
                     manifestHashes, new ArrayList<>(dataHashes));
             return new Result(id, counts[0], counts[1], counts[2], counts[3], uploader.uploaded, uploader.uploadedBytes,
                     dataHashes.size() - uploader.uploadedData, counts[4]);

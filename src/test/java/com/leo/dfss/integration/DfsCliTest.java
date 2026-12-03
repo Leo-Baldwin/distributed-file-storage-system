@@ -188,6 +188,16 @@ class DfsCliTest {
         }
     }
 
+    @Test
+    void aSettingsFileNamedExplicitlyButMissing_isAnError_notIgnored() {
+        System.setProperty("dfs.config.file", tempDir.resolve("no-such.env").toString());
+        try {
+            assertEquals(1, Dfs.run("status"));
+        } finally {
+            System.setProperty("dfs.config.file", "none");
+        }
+    }
+
     private static String captureStdout(Runnable r) {
         PrintStream original = System.out;
         ByteArrayOutputStream buf = new ByteArrayOutputStream();

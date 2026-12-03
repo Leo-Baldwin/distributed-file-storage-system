@@ -74,13 +74,36 @@ class TrafficEncryptionTest {
     }
 
     @Test
+    void chunkTrafficToANode_isUnreadableToo() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        try (VerifiedListener relay = VerifiedListener.open(0)) {
+            ByteArrayOutputStream recorded = tap(relay, cluster.nodes.get(0).getPort());
+            // Unencrypted content on purpose, so only the connection's encryption can hide it
+            byte[] chunk = "VISIBLE-ONLY-IF-THE-CONNECTION-IS-UNENCRYPTED ".repeat(50).getBytes(StandardCharsets.US_ASCII);
+            String hash = com.leo.dfss.common.ChunkHashes.sha256Hex(chunk);
+            try (com.leo.dfss.client.NodeSession s = com.leo.dfss.client.NodeSession.open("127.0.0.1",
+                    relay.socket().getLocalPort(), cluster.token)) {
+                s.uploadChunk(hash, chunk);
+                assertArrayEquals(chunk, s.downloadChunk(hash));
+            }
+            String wire;
+            synchronized (recorded) {
+                wire = recorded.toString(StandardCharsets.ISO_8859_1);
+            }
+            assertTrue(wire.contains("WELCOME"), "the tap really saw the conversation");
+            for (String secret : new String[]{"VISIBLE-ONLY", hash, "CHUNK_UPLOAD", "CHUNK_DOWNLOAD"}) {
+                assertFalse(wire.contains(secret), "'" + secret + "' was readable on the network");
+            }
+        }
+    }
+
+    @Test
     void afterTheHandshake_nothingIsReadableOnTheNetwork() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 2);
         try (VerifiedListener relay = VerifiedListener.open(0)) {
             ByteArrayOutputStream recorded = tap(relay, cluster.coordinator.getPort());
             ClientConfig viaTap = ClientConfig.local(relay.socket().getLocalPort()).withClusterToken(cluster.token);
             Path file = Files.write(tempDir.resolve("tax-return-2026.pdf"), new byte[20_000]);
-            new Random(1).nextBytes(new byte[1]);
             String id = new UploadOrchestratorClient(viaTap).uploadFile(file);
             assertNotNull(id);
 

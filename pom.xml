@@ -58,6 +58,10 @@
                 <version>3.2.5</version>
                 <configuration>
                     <useModulePath>false</useModulePath>
+                    <systemPropertyVariables>
+                        <!-- Tests never read a dfs settings file from the developer's machine -->
+                        <dfs.config.file>none</dfs.config.file>
+                    </systemPropertyVariables>
                 </configuration>
             </plugin>
             <plugin>

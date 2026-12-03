@@ -125,6 +125,7 @@ public sealed interface CatalogCommand {
                     out.writeInt(s.copies());
                     Codec.hashes(out, s.manifestHashes());
                     Codec.hashes(out, s.dataHashes());
+                    Codec.str(out, s.forgetVerifier());
                 }
                 case ForgetSnapshots f -> {
                     out.writeByte(FORGET_SNAPSHOTS);
@@ -187,7 +188,7 @@ public sealed interface CatalogCommand {
                     yield new ForgetSnapshots(ids);
                 }
                 case COMMIT_SNAPSHOT -> new CommitSnapshot(new CatalogSnapshot.SnapshotEntry(Codec.str(in), in.getLong(),
-                        Codec.str(in), Codec.str(in), in.getInt(), Codec.hashes(in), Codec.hashes(in)));
+                        Codec.str(in), Codec.str(in), in.getInt(), Codec.hashes(in), Codec.hashes(in), Codec.str(in)));
                 case IMPORT_CATALOG -> {
                     long when = in.getLong();
                     int n = Codec.count(in, 40);

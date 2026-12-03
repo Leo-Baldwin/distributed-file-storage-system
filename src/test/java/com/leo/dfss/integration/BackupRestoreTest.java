@@ -290,6 +290,31 @@ class BackupRestoreTest {
     }
 
     @Test
+    void onlyTheDataKeyThatMadeASnapshot_canForgetIt_evenAfterCatalogRecovery() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
+        String id = new BackupClient(client()).backup(makeTree(), "test-host").snapshotId();
+
+        // A storage node (cluster token, no data key) forging a proof
+        assertThrows(IllegalArgumentException.class,
+                () -> cluster.coordinator.forgetSnapshots(List.of(id), List.of("00".repeat(32))));
+        // Someone else's data key
+        assertThrows(IOException.class, () -> new SnapshotClient(cluster.client().withKeys(DataKeys.generate()))
+                .forget(List.of(id)));
+        assertTrue(cluster.coordinator.getSnapshot(id).isPresent());
+
+        // The lock survives the catalog being rebuilt from its backup
+        backUpCatalogAndWait();
+        cluster.replaceCoordinatorAfterLosingItsData(true);
+        TestCluster.awaitTrue(() -> !cluster.coordinator.isRecoveringCatalog(), () -> "catalog not recovered");
+        letMergesSettle();
+        assertNotNull(cluster.coordinator.getSnapshot(id).orElseThrow().forgetVerifier());
+        assertThrows(IllegalArgumentException.class,
+                () -> cluster.coordinator.forgetSnapshots(List.of(id), List.of("00".repeat(32))));
+
+        assertEquals(1, new SnapshotClient(client()).forget(List.of(id)), "the owner can");
+    }
+
+    @Test
     void restore_refusesANonEmptyTarget() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
         BackupClient.Result r = new BackupClient(client()).backup(makeTree(), "test-host");

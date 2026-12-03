@@ -127,6 +127,27 @@ class MultiCoordinatorTest {
     }
 
     @Test
+    void aMachineWithOnlyTheClusterToken_cantSendCoordinatorMessages() throws Exception {
+        cluster = TestCluster.startReplicated(tempDir.resolve("cluster"), 3, 1);
+        CoordinatorServer leader = cluster.leader();
+        com.leo.dfss.config.HostPort addr = cluster.coordinatorAddresses.get(cluster.indexOf(leader));
+        String someMember = cluster.coordinatorAddresses.get((cluster.indexOf(leader) + 1) % 3).toString();
+        try (java.net.Socket s = new java.net.Socket(addr.host(), addr.port())) {
+            var reader = new com.leo.dfss.transport.TcpMessageReader(s.getInputStream());
+            var writer = new com.leo.dfss.transport.TcpMessageWriter(s.getOutputStream());
+            com.leo.dfss.transport.Handshake.client(s, reader, writer, cluster.token); // a node or client: token only
+            // A forged message claiming to be a coordinator, from a far-future term
+            com.leo.dfss.raft.RaftMessage forged = new com.leo.dfss.raft.RaftMessage.AppendRequest(1_000_000, someMember,
+                    addr.toString(), 0, 0, List.of(), 0);
+            writer.send(new com.leo.dfss.protocol.Message("RAFT", ""), com.leo.dfss.raft.RaftCodec.encode(forged));
+            s.setSoTimeout(5_000);
+            assertNull(reader.read(), "the connection is closed");
+        }
+        Thread.sleep(500);
+        assertTrue(leader.isLeader(), "the forged message had no effect");
+    }
+
+    @Test
     void whenTheLeaderIsLost_anotherTakesOver_andTheClusterCarriesOn() throws Exception {
         cluster = TestCluster.startReplicated(tempDir.resolve("cluster"), 3, 3);
         Path before = randomFile("before.bin", 200_000, 3);

@@ -34,6 +34,9 @@ public final class InviteFile {
     private record Contents(String token, List<String> coordinators, long expiresEpochMs) {
     }
 
+    /** A lost invite can be attacked offline, so its passphrase must be reasonably long. */
+    public static final int MIN_PASSPHRASE_CHARS = 12;
+
     private static final Gson GSON = new Gson();
     private static final byte[] AAD = "dfs-invite-v1".getBytes(StandardCharsets.US_ASCII);
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -43,6 +46,9 @@ public final class InviteFile {
 
     /** Writes a new invite (never overwriting a file), readable only by its owner. */
     public static void create(Path file, Invite invite, char[] passphrase, KeyFile.Argon2Settings settings) throws IOException {
+        if (passphrase.length < MIN_PASSPHRASE_CHARS) {
+            throw new IllegalArgumentException("an invite's passphrase must be at least " + MIN_PASSPHRASE_CHARS + " characters");
+        }
         byte[] salt = new byte[16], nonce = new byte[12];
         RANDOM.nextBytes(salt);
         RANDOM.nextBytes(nonce);

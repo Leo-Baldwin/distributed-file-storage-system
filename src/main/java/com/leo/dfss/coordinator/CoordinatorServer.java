@@ -1318,12 +1318,31 @@ public class CoordinatorServer {
      *
      * @return how many were forgotten
      */
-    public int forgetSnapshots(List<String> snapshotIds) {
-        if (snapshotIds.isEmpty() || snapshotIds.size() > 10_000
+    public int forgetSnapshots(List<String> snapshotIds, List<String> proofs) {
+        if (snapshotIds.isEmpty() || snapshotIds.size() > 10_000 || proofs.size() != snapshotIds.size()
                 || !snapshotIds.stream().allMatch(id -> id != null && id.matches("[0-9a-f-]{36}"))) {
-            throw new IllegalArgumentException("expected 1 to 10000 snapshot IDs");
+            throw new IllegalArgumentException("expected 1 to 10000 snapshot IDs, each with a proof");
         }
-        Object r = propose(new CatalogCommand.ForgetSnapshots(List.copyOf(snapshotIds)));
+        // Only a holder of the data key that made a snapshot may forget it: a machine with just the
+        // cluster token (a storage node, perhaps at a friend's) must not be able to get backups deleted
+        List<String> allowed = new ArrayList<>();
+        for (int i = 0; i < snapshotIds.size(); i++) {
+            Optional<com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry> s = store.getSnapshot(snapshotIds.get(i));
+            if (s.isEmpty()) continue; // already gone
+            String lock = s.get().forgetVerifier();
+            if (lock != null) {
+                String proof = proofs.get(i);
+                if (proof == null || !proof.matches("[0-9a-f]{64}") || !java.security.MessageDigest.isEqual(
+                        com.leo.dfss.crypto.ChunkCipher.verifierOf(proof).getBytes(java.nio.charset.StandardCharsets.US_ASCII),
+                        lock.getBytes(java.nio.charset.StandardCharsets.US_ASCII))) {
+                    throw new IllegalArgumentException("Not allowed to forget snapshot " + snapshotIds.get(i)
+                            + ": that needs the data key it was made with");
+                }
+            }
+            allowed.add(snapshotIds.get(i));
+        }
+        if (allowed.isEmpty()) return 0;
+        Object r = propose(new CatalogCommand.ForgetSnapshots(List.copyOf(allowed)));
         int n = r instanceof Integer i ? i : 0;
         if (n > 0) catalogBackup.markDirty();
         return n;

@@ -173,7 +173,8 @@ public class CoordinatorConnection extends Thread {
 
     private void handleSnapshotsForget(Message header, TcpMessageWriter writer) throws IOException {
         com.leo.dfss.protocol.SnapshotsForgetRequest req = parse(header, com.leo.dfss.protocol.SnapshotsForgetRequest.class);
-        int n = coordinator.forgetSnapshots(req.snapshotIds() == null ? List.of() : req.snapshotIds());
+        int n = coordinator.forgetSnapshots(req.snapshotIds() == null ? List.of() : req.snapshotIds(),
+                req.proofs() == null ? List.of() : req.proofs());
         writer.send(new Message("SNAPSHOTS_FORGET_RESPONSE",
                 gson.toJson(new com.leo.dfss.protocol.SnapshotsForgetResponse(n))), null);
     }
@@ -219,7 +220,7 @@ public class CoordinatorConnection extends Thread {
         com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry s = new com.leo.dfss.meta.CatalogSnapshot.SnapshotEntry(
                 req.snapshotId(), req.createdEpochMs(), req.label(), req.manifestMac(), req.copies(),
                 List.copyOf(hashes.subList(0, req.manifestChunks())),
-                List.copyOf(hashes.subList(req.manifestChunks(), hashes.size())));
+                List.copyOf(hashes.subList(req.manifestChunks(), hashes.size())), req.forgetVerifier());
         CoordinatorServer.CommitOutcome o = coordinator.commitSnapshot(s);
         writer.send(new Message("SNAPSHOT_COMMIT_ACK",
                 gson.toJson(new com.leo.dfss.protocol.SnapshotCommitAck(o.status(), o.message(), o.missingChunks()))), null);

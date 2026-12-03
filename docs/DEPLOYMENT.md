@@ -26,7 +26,22 @@ off-site machine (a relative's or a friend's) running just a node.
 |---|---|---|
 | **Data key** (key file + passphrase, or the recovery key) | Clients only | Your data can't be read by anyone, you included. Keep the recovery key offline. |
 | **Cluster token** | Every machine (`/etc/dfs/cluster.token`) | Make a new one and redistribute it; data is unaffected |
-| **Invite files** | A USB stick, briefly | They expire (7 days by default) and need their passphrase |
+| **Coordinator key** | Coordinator machines only (`/etc/dfs/coordinator.key`) | Make a new one and restart the coordinators |
+| **Invite files** | A USB stick, briefly | Treat a lost invite as a lost cluster token (see below) |
+
+**What each secret allows.** The **cluster token** makes a machine a member. A member can store and
+fetch (encrypted) chunks, add files and snapshots, report what it holds, and ask for garbage
+collection, which only ever frees data nothing needs. It can't read anything (that needs the data
+key), it can't forget your snapshots (that needs proof of the data key that made them), and it can't
+alter the catalog's replicated log (that needs the **coordinator key**). A machine that holds the
+token could still misbehave as a member, for example by deleting its own copies, which repair then
+recreates elsewhere, so give the token only to machines you trust to that extent.
+
+**Invites** carry the cluster token, sealed with a passphrase of at least 12 characters (only from
+the prompt, a passphrase file, or `DFS_INVITE_PASSPHRASE`, never your data-key passphrase). An
+invite's expiry stops `dfs join` from accepting it later, but it can't stop someone who copied the
+file from trying passphrases offline. If an invite is lost, make a new cluster token and redistribute
+it.
 
 The network between machines needs no extra protection: every connection is encrypted and
 authenticated, and each one uses fresh keys (forward secrecy).
@@ -47,19 +62,22 @@ starts nothing.
 
 ## 2. Start the first cluster
 
-On **one** machine, make the cluster token:
+On **one** machine, make the cluster token and the coordinator key:
 
 ```bash
 sudo dfs cluster-token --out /etc/dfs/cluster.token
-sudo chown dfs /etc/dfs/cluster.token
+sudo dfs cluster-token --out /etc/dfs/coordinator.key
+sudo chown dfs /etc/dfs/cluster.token /etc/dfs/coordinator.key
 ```
 
-Copy it to the other coordinator machines (same path, same owner). On **each coordinator**, write
-`/etc/dfs/coordinator.env` (its own address on the `DFS_ADVERTISE` line):
+Copy both to the other coordinator machines (same paths, same owner). The coordinator key goes on
+coordinators only. On **each coordinator**, write `/etc/dfs/coordinator.env` (its own address on the
+`DFS_ADVERTISE` line):
 
 ```bash
 DFS_DATA_DIR=/var/lib/dfs/coordinator
 DFS_CLUSTER_TOKEN_FILE=/etc/dfs/cluster.token
+DFS_COORDINATOR_KEY_FILE=/etc/dfs/coordinator.key
 DFS_COORDINATORS=host-a:9000,host-b:9000,host-c:9000
 DFS_ADVERTISE=host-a:9000
 ```
@@ -83,9 +101,10 @@ On the new machine (after step 1):
 sudo dfs join /media/usb/invite.dfs --role node --failure-domain "$(hostname)" --install-service
 ```
 
-That checks the cluster is reachable, writes `/etc/dfs/cluster.token`, `/etc/dfs/dfs.env` and
-`/etc/dfs/node.env` (data in `/var/lib/dfs/node`), then installs and starts the node service.
-`dfs status` shows it. Use the same invite for every new machine until it expires.
+That checks the cluster is reachable, writes `/etc/dfs/cluster.token` (or keeps the identical one a
+coordinator on the same machine already has), `/etc/dfs/dfs.env` and `/etc/dfs/node.env` (data in
+`/var/lib/dfs/node`), then installs and starts the node service. If anything fails partway, what it
+wrote is removed, so you can simply run it again. `dfs status` shows the new node. Use the same invite for every new machine until it expires.
 
 For a **client** (a machine you back up from), join with `--role client`. Without root, settings
 go to `~/.config/dfs/`, and the `dfs` command reads them from there automatically. Then copy your
@@ -98,8 +117,9 @@ key file to it (or recreate it from the recovery key), and see [BACKUPS.md](BACK
 | 9000 | coordinators | everyone |
 | 9100 | storage nodes | clients and other nodes |
 
-Open these between your machines only. A machine on another network (an off-site node) must be
-able to reach the coordinators, and they its node port: forward the ports on the routers, or use a
+Open these between your machines only. Everything sent is encrypted; only message sizes and
+timing are visible to someone watching the network. A machine on another network (an off-site
+node) must be able to reach the coordinators, and they its node port: forward the ports on the routers, or use a
 VPN you run yourself. The traffic is encrypted either way.
 
 ## Day to day
@@ -120,7 +140,7 @@ handshake can change between versions). Data and settings are kept.
 
 - **A node** whose disk died: join the new machine with an invite. The lost copies are recreated
   elsewhere automatically.
-- **A coordinator** whose disk died: install, put back its `coordinator.env` and the cluster token,
+- **A coordinator** whose disk died: install, put back its `coordinator.env`, the cluster token and the coordinator key,
   add `DFS_REJOIN=true` to `coordinator.env`, and start the service. It is refilled from the other
   coordinators, and doesn't vote until it has caught up. The line is harmless afterwards (it's
   ignored once the coordinator has its data back), but you can remove it.

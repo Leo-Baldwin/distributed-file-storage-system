@@ -55,6 +55,12 @@ class InviteFileTest {
     void anInviteIsNeverOverwritten() throws Exception {
         Path f = write(System.currentTimeMillis() + 60_000);
         assertThrows(IOException.class, () -> InviteFile.create(f,
-                new InviteFile.Invite(token, List.of("x:1"), Long.MAX_VALUE), "p".toCharArray(), FAST));
+                new InviteFile.Invite(token, List.of("x:1"), Long.MAX_VALUE), "long enough phrase".toCharArray(), FAST));
+    }
+
+    @Test
+    void aShortPassphrase_isRefused() {
+        assertThrows(IllegalArgumentException.class, () -> InviteFile.create(dir.resolve("short.dfs"),
+                new InviteFile.Invite(token, List.of("x:1"), Long.MAX_VALUE), "short".toCharArray(), FAST));
     }
 }

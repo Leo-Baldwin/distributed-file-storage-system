@@ -24,7 +24,9 @@ import java.util.Map;
  */
 public final class SnapshotTable {
 
-    private static final byte[] MAGIC = "DFSSNT1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MAGIC = "DFSSNT2".getBytes(StandardCharsets.US_ASCII);
+    /** Tables written before snapshots had forget locks. */
+    private static final byte[] MAGIC_V1 = "DFSSNT1".getBytes(StandardCharsets.US_ASCII);
     private static final HexFormat HEX = HexFormat.of();
 
     private SnapshotTable() {
@@ -57,6 +59,7 @@ public final class SnapshotTable {
                     varint(out, list.size());
                     for (String h : list) varint(out, index.get(h));
                 }
+                str(out, s.forgetVerifier() == null ? "" : s.forgetVerifier());
             }
             return buf.toByteArray();
         } catch (IOException e) {
@@ -67,7 +70,9 @@ public final class SnapshotTable {
     /** @throws IllegalArgumentException if the data isn't a well-formed table */
     public static List<CatalogSnapshot.SnapshotEntry> decode(byte[] data) {
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(data))) {
-            if (!java.util.Arrays.equals(in.readNBytes(MAGIC.length), MAGIC)) {
+            byte[] magic = in.readNBytes(MAGIC.length);
+            boolean v1 = java.util.Arrays.equals(magic, MAGIC_V1);
+            if (!v1 && !java.util.Arrays.equals(magic, MAGIC)) {
                 throw new IllegalArgumentException("not a snapshot table");
             }
             int n = in.readInt();
@@ -99,7 +104,9 @@ public final class SnapshotTable {
                     }
                     lists.add(list);
                 }
-                out.add(new CatalogSnapshot.SnapshotEntry(id, created, label, mac, copies, lists.get(0), lists.get(1)));
+                String verifier = v1 ? "" : str(in);
+                out.add(new CatalogSnapshot.SnapshotEntry(id, created, label, mac, copies, lists.get(0), lists.get(1),
+                        verifier.isEmpty() ? null : verifier));
             }
             if (in.read() != -1) throw new IllegalArgumentException("trailing data");
             return out;

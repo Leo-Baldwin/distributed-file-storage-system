@@ -44,7 +44,13 @@ public record CatalogSnapshot(long generation, long createdEpochMs, List<FileEnt
      * @param dataHashes     every distinct data chunk the snapshot's files use
      */
     public record SnapshotEntry(String snapshotId, long createdEpochMs, String label, String manifestMac, int copies,
-                                List<String> manifestHashes, List<String> dataHashes) {
+                                List<String> manifestHashes, List<String> dataHashes, String forgetVerifier) {
+
+        /** Without a forget lock (snapshots made before locks existed: anyone in the cluster may forget them). */
+        public SnapshotEntry(String snapshotId, long createdEpochMs, String label, String manifestMac, int copies,
+                             List<String> manifestHashes, List<String> dataHashes) {
+            this(snapshotId, createdEpochMs, label, manifestMac, copies, manifestHashes, dataHashes, null);
+        }
     }
 
     /**

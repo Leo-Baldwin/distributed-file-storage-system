@@ -16,8 +16,16 @@ install -m 644 "$HERE/lib/dfs.jar" /opt/dfs/lib/dfs.jar
 install -m 755 "$HERE/bin/dfs" /opt/dfs/bin/dfs
 ln -sf /opt/dfs/bin/dfs /usr/local/bin/dfs
 
+NOLOGIN=$(command -v nologin || echo /sbin/nologin)
 if ! id dfs >/dev/null 2>&1; then
-  useradd --system --home-dir /var/lib/dfs --shell /usr/sbin/nologin dfs
+  if command -v useradd >/dev/null 2>&1; then
+    useradd --system --home-dir /var/lib/dfs --shell "$NOLOGIN" dfs
+  elif command -v adduser >/dev/null 2>&1; then
+    adduser -S -D -H -h /var/lib/dfs -s "$NOLOGIN" dfs   # BusyBox/Alpine style
+  else
+    echo "Can't create the 'dfs' system user (no useradd or adduser); create it, then run this again" >&2
+    exit 1
+  fi
 fi
 install -d -m 750 -o root -g dfs /etc/dfs
 install -d -m 750 -o dfs -g dfs /var/lib/dfs
