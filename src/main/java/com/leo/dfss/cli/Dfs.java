@@ -47,6 +47,7 @@ import java.util.concurrent.Callable;
                 Dfs.Invite.class,
                 Dfs.Join.class,
                 Dfs.Check.class,
+                Dfs.DashboardCmd.class,
                 CommandLine.HelpCommand.class
         })
 public final class Dfs {
@@ -159,14 +160,17 @@ public final class Dfs {
                 description = "How long a node may be down before its copies are recreated elsewhere "
                         + "(env DFS_LOST_AFTER_MINUTES, default ${DEFAULT-VALUE}).",
                 defaultValue = "${env:DFS_LOST_AFTER_MINUTES:-10}")
-        long lostAfterMinutes;
+        double lostAfterMinutes; // fractions allowed (e.g. 0.25 for a demo)
 
         @Override
         public Integer call() throws Exception {
+            if (!(lostAfterMinutes >= 0.1)) {
+                throw new IllegalArgumentException("--lost-after-minutes must be at least 0.1");
+            }
             CoordinatorConfig config = new CoordinatorConfig(port, dataDir, replicationFactor,
                     CoordinatorConfig.DEFAULT_HEARTBEAT_TIMEOUT_MS,
                     CoordinatorConfig.DEFAULT_SWEEP_INTERVAL_MS,
-                    lostAfterMinutes * 60_000,
+                    Math.round(lostAfterMinutes * 60_000),
                     CoordinatorConfig.DEFAULT_REPAIR_INTERVAL_MS,
                     CoordinatorConfig.DEFAULT_TASK_TTL_MS,
                     serverToken(clusterTokenFile, insecure), catalogIntervalSeconds * 1000, recoverCatalog)
@@ -809,6 +813,30 @@ public final class Dfs {
                         + "recreate it from your recovery key). Commands read " + result.settingsFile()
                         + (dir.equals(Path.of(System.getProperty("user.home"), ".config", "dfs")) || dir.equals(Path.of("/etc/dfs"))
                         ? " automatically." : " when DFS_CONFIG_FILE points at it."));
+            }
+            return 0;
+        }
+    }
+
+    @Command(name = "dashboard", mixinStandardHelpOptions = true,
+            description = "Show the cluster in a web page on this machine (read-only; only this machine can open it).")
+    static final class DashboardCmd extends ClientOptions implements Callable<Integer> {
+
+        @Option(names = "--port", description = "Local port for the page (default ${DEFAULT-VALUE}; env DFS_DASHBOARD_PORT).",
+                defaultValue = "${env:DFS_DASHBOARD_PORT:-9800}")
+        int port;
+
+        @Option(names = "--refresh-ms", description = "How often to read the cluster, in ms (default ${DEFAULT-VALUE}).",
+                defaultValue = "2000")
+        long refreshMs;
+
+        @Override
+        public Integer call() throws Exception {
+            if (refreshMs < 250) throw new IllegalArgumentException("--refresh-ms must be at least 250");
+            try (com.leo.dfss.dashboard.Dashboard d = com.leo.dfss.dashboard.Dashboard.start(toConfig(), port, refreshMs)) {
+                System.err.println("Dashboard: " + d.url() + "  (only this machine can open it; Ctrl-C to stop)");
+                System.out.println(d.url());
+                Thread.currentThread().join(); // until Ctrl-C
             }
             return 0;
         }

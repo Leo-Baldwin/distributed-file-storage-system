@@ -26,7 +26,7 @@ The dissertation version is preserved at the tag [`v1.0-dissertation`](https://g
 | 5 | Decentralised coordinator (recovery, then Raft) | ✅ Manual recovery (with Phase 4); automatic failover on a from-scratch Raft |
 | 6 | Backup workflow | ✅ Snapshots with content-defined chunking, restore, retention, garbage collection, check, systemd units ([guide](BACKUPS.md)) |
 | 7 | Deployment and joining new hosts | ✅ Built-in encryption of every connection (forward secrecy), `dfs invite`/`join`, packaged download with installer and systemd units ([guide](DEPLOYMENT.md)). Not yet run on Linux hardware |
-| 8 | Dashboard and demo | Planned |
+| 8 | Dashboard and demo | ✅ `dfs dashboard`: a read-only web page on the machine you look from (loopback only), following the leader through failovers; `scripts/demo.sh` unplugs the leader and a storage node and restores every file. The demo video is yet to be recorded |
 | 9 | Optional: distributed processing, S3 API | Optional |
 
 ---
@@ -97,12 +97,16 @@ This builds on the dissertation's replication: writes go to several copies, hear
   - no permanent secrets on the stick
 
 ## Phase 8: Dashboard and demo
-- A read-only web dashboard served by the coordinator, showing:
+- A read-only web dashboard, showing:
   - hosts and their roles
   - copy health and repairs
   - storage use
   - snapshots
 - **Demo:** unplug a host, including the coordinator leader, and watch failover and self-healing keep every file readable.
+- **Built:** the dashboard runs on the machine you look from (`dfs dashboard`), not on a coordinator. It
+  reads the cluster over the usual encrypted connections, so no coordinator opens anything new to the
+  network, and it keeps working when the leader it was reading from dies. It is served on 127.0.0.1 only
+  and refuses requests addressed to any other name (DNS rebinding). `scripts/demo.sh` is the demo.
 
 ## Phase 9: Optional extensions
 - **Distributed processing:** hosts report CPU, RAM and GPU, and a small job runner spreads work across them. For AI workloads, integrate existing tools such as llama.cpp RPC or exo.

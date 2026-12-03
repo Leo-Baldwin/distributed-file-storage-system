@@ -125,6 +125,10 @@ VPN you run yourself. The traffic is encrypted either way.
 ## Day to day
 
 - `dfs status`: machines, copies, repairs, and catalog backup warnings.
+- `dfs dashboard`: the same as a live web page, on the machine you run it on (it needs the cluster
+  token, so run it on a machine that joined). Open `http://127.0.0.1:9800/`. To watch from a
+  machine that hasn't joined, forward the port over SSH: `ssh -L 9800:127.0.0.1:9800 host-a`, then
+  `dfs dashboard` on host-a.
 - `dfs check`: every file and snapshot readable? (non-zero exit if not)
 - Logs: `journalctl -u dfs-node`, `journalctl -u dfs-coordinator`.
 - A machine that goes down is waited for (10 minutes by default), then its copies are recreated

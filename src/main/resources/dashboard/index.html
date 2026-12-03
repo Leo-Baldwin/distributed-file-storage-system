@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dfs cluster</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <header>
+    <h1>dfs cluster</h1>
+    <p id="updated" class="muted">Connecting…</p>
+  </header>
+
+  <section id="verdict" class="verdict" aria-live="polite">
+    <span class="dot"></span><span id="verdict-text">Taking the first reading…</span>
+  </section>
+
+  <section>
+    <h2>Coordinators</h2>
+    <ul id="coordinators" class="chips"></ul>
+  </section>
+
+  <section>
+    <h2>Storage nodes</h2>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>State</th><th>Machine</th><th>Node</th><th class="num">Chunks</th><th>Space used</th><th>Last heard</th></tr></thead>
+        <tbody id="nodes"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Copies</h2>
+    <div class="figures" id="health"></div>
+    <p id="activity" class="muted"></p>
+  </section>
+
+  <section>
+    <h2>Snapshots</h2>
+    <p id="snapshots-summary" class="muted"></p>
+    <ul id="snapshots" class="plain"></ul>
+  </section>
+
+  <section>
+    <h2>What happened</h2>
+    <ul id="events" class="events"></ul>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

@@ -152,6 +152,8 @@ The Coordinator hands out this work in its replies to Node heartbeats, so it nev
 
 **Watching it.** `dfs status` lists every host (`UP`, `DOWN` or `LOST`, with its chunk count and free space), counts chunks as healthy, under-replicated or unavailable, and shows repairs, rebalancing moves and surplus copies removed. It exits with code 2 if any chunk has no readable copy, so scripts can alert on it.
 
+**The dashboard.** `dfs dashboard` shows the same as a web page that refreshes itself every 2 seconds: which coordinator leads, every storage node and its space, copy health and repairs, snapshots, and a running list of what happened ("127.0.0.1:19203 stopped answering", "127.0.0.1:19202 is now the leader", "4 missing copies recreated"). It runs on the machine you look from and only that machine can open it (`http://127.0.0.1:9800/`). It talks to the cluster over the usual encrypted connections, so it follows the leader through a failover. `scripts/demo.sh` starts a cluster on one machine, backs up a folder of generated files, unplugs the leader and a storage node while you watch, and restores every file byte-identical.
+
 ### Erasure Coding
 
 As an alternative to full copies, a file can be stored with **Reed–Solomon erasure coding**: `dfs put --erasure 4+2`.
