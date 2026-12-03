@@ -4,6 +4,8 @@
 
 const REFRESH_MS = 2000;
 const $ = (id) => document.getElementById(id);
+const str = (x) => (x === null || x === undefined ? "" : String(x)); // the cluster might leave a field out
+const num = (x) => (typeof x === "number" && isFinite(x) ? x : 0);
 
 function el(tag, attrs, ...children) {
   const e = document.createElement(tag);
@@ -40,11 +42,12 @@ function verdict(st) {
   const s = st.status;
   if (!st.leader) return ["bad", st.problem || "No coordinator is leading right now"];
   if (!s) return ["warn", st.problem || "Waiting for the leader's first figures…"];
+  // e.g. a new leader whose nodes are reconnecting: the figures shown are the previous ones
+  if (st.problem) return ["warn", st.problem];
   if (s.unavailable > 0) return ["bad", s.unavailable + " chunk(s) have no reachable copy right now"];
-  const down = s.nodes.filter((n) => n.state !== "UP").length;
+  const down = (s.nodes || []).filter((n) => n.state !== "UP").length;
   if (s.underReplicated > 0) return ["warn", "Repairing: " + s.underReplicated + " chunk(s) are short of copies. Everything is still readable"];
   if (down > 0) return ["warn", down + " node(s) down. Every chunk still has all its copies"];
-  if (st.problem) return ["warn", st.problem];
   if (s.chunks === 0) return ["good", "Cluster healthy. Nothing stored yet"];
   return ["good", "All data healthy: " + s.chunks.toLocaleString() + " chunks, each with all its copies"];
 }
@@ -58,33 +61,38 @@ function render(st) {
   $("updated").textContent = "Updated " + clock(st.updatedEpochMs)
     + (stale ? " · figures from " + ago(st.statusEpochMs, now) : "");
 
-  $("coordinators").replaceChildren(...st.coordinators.map((c) => {
-    const lvl = c.role === "leader" ? "good" : c.role === "follower" ? "" : "bad";
-    return el("li", { class: c.role }, el("span", { class: "dot " + lvl }),
-      el("span", { class: "mono" }, c.address), el("span", { class: "role" }, c.role));
+  $("coordinators").replaceChildren(...(st.coordinators || []).map((c) => {
+    const role = str(c.role);
+    const lvl = role === "leader" ? "good" : role === "follower" ? "" : role === "unknown" ? "" : "bad";
+    const li = el("li", { class: role === "leader" ? "leader" : "" }, el("span", { class: "dot " + lvl }),
+      el("span", { class: "mono" }, str(c.address)), el("span", { class: "role" }, role));
+    if (c.detail) li.title = str(c.detail); // why it can't be reached (e.g. wrong cluster token)
+    return li;
   }));
 
   const s = st.status;
-  const nodes = s ? s.nodes : [];
+  const nodes = s && Array.isArray(s.nodes) ? s.nodes : [];
   $("nodes").replaceChildren(...(nodes.length ? nodes.map((n) => {
-    const lvl = n.state === "UP" ? "good" : n.state === "DOWN" ? "warn" : "bad";
-    const used = Math.max(0, n.capacityBytes - n.freeBytes);
-    const pct = n.capacityBytes > 0 ? Math.min(100, (100 * used) / n.capacityBytes) : 0;
+    const state = str(n.state), id = str(n.nodeId);
+    const lvl = state === "UP" ? "good" : state === "DOWN" ? "warn" : "bad";
+    const cap = num(n.capacityBytes);
+    const used = Math.max(0, cap - num(n.freeBytes));
+    const pct = cap > 0 ? Math.min(100, (100 * used) / cap) : 0;
     const fill = el("span", {});
     fill.style.width = pct.toFixed(1) + "%"; // via the style object: the page's security policy forbids inline styles
     const bar = el("span", { class: "bar" }, fill);
     return el("tr", {},
-      el("td", { class: "state" }, el("span", { class: "dot " + lvl }), n.state.toLowerCase()),
-      el("td", {}, n.failureDomain),
-      el("td", { class: "mono", title: n.nodeId + " at " + n.host + ":" + n.port }, n.nodeId.slice(0, 8)),
-      el("td", { class: "num" }, n.chunks.toLocaleString()),
-      el("td", {}, bar, n.capacityBytes > 0 ? bytes(used) + " of " + bytes(n.capacityBytes) : "—"),
-      el("td", { class: "muted" }, n.lastSeenEpochMs ? ago(n.lastSeenEpochMs, now) : "—"));
+      el("td", { class: "state" }, el("span", { class: "dot " + lvl }), state.toLowerCase()),
+      el("td", {}, str(n.failureDomain)),
+      el("td", { class: "mono", title: id + " at " + str(n.host) + ":" + str(n.port) }, id.slice(0, 8)),
+      el("td", { class: "num" }, num(n.chunks).toLocaleString()),
+      el("td", {}, bar, cap > 0 ? bytes(used) + " of " + bytes(cap) : "—"),
+      el("td", { class: "muted" }, n.lastSeenEpochMs ? ago(num(n.lastSeenEpochMs), now) : "—"));
   }) : [el("tr", {}, el("td", { colspan: "6", class: "muted" }, "No figures yet"))]));
 
   if (s) {
     const fig = (value, label, lvl) => el("div", { class: "figure " + (lvl || "") },
-      el("div", { class: "value" }, value.toLocaleString()), el("div", { class: "label" }, label));
+      el("div", { class: "value" }, num(value).toLocaleString()), el("div", { class: "label" }, label));
     $("health").replaceChildren(
       fig(s.chunks, "chunks stored"),
       fig(s.healthy, "with all their copies"),
@@ -106,18 +114,35 @@ function render(st) {
         " · " + x.chunks.toLocaleString() + " chunks · " + x.copies + " copies"))));
   }
 
-  $("events").replaceChildren(...st.events.map((e) => el("li", {},
-    el("time", {}, clock(e.epochMs)), el("span", { class: "dot " + e.level }), el("span", {}, e.text))));
+  const levels = ["good", "warn", "bad", "info"];
+  $("events").replaceChildren(...(st.events || []).map((e) => el("li", {},
+    el("time", {}, clock(num(e.epochMs))), el("span", { class: "dot " + (levels.includes(e.level) ? e.level : "info") }),
+    el("span", {}, str(e.text)))));
+}
+
+function showError(text) {
+  $("verdict").className = "verdict bad";
+  $("verdict-text").textContent = text;
 }
 
 async function tick() {
+  let st = null;
   try {
     const r = await fetch("api/state", { cache: "no-store" });
+    if (r.status === 401) throw new Error("key");
     if (!r.ok) throw new Error("HTTP " + r.status);
-    render(await r.json());
+    st = await r.json();
   } catch (e) {
-    $("verdict").className = "verdict bad";
-    $("verdict-text").textContent = "Can't reach the dashboard program. Is 'dfs dashboard' still running?";
+    showError(e.message === "key"
+      ? "This dashboard was restarted: open the new address 'dfs dashboard' printed"
+      : "Can't reach the dashboard program. Is 'dfs dashboard' still running?");
+  }
+  if (st) {
+    try {
+      render(st);
+    } catch (e) {
+      showError("The dashboard received figures it couldn't show (" + e.message + ")");
+    }
   }
   setTimeout(tick, REFRESH_MS);
 }

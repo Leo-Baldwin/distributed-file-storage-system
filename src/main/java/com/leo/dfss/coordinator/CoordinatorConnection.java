@@ -560,7 +560,8 @@ public class CoordinatorConnection extends Thread {
         RepairPlanner.Health h = coordinator.health();
         StatusResponse response = new StatusResponse(nodes, h.chunks(), h.healthy(), h.underReplicated(),
                 h.unavailable(), h.tasksInFlight(), h.repairsCompleted(), h.movesCompleted(),
-                h.surplusRemoved(), h.tasksAbandoned(), coordinator.catalogBackupWarning());
+                h.surplusRemoved(), h.tasksAbandoned(), coordinator.catalogBackupWarning(),
+                coordinator.awaitingNodes() || !coordinator.hasCompleteView(now));
         writer.send(new Message("STATUS_RESPONSE", gson.toJson(response)), null);
     }
 

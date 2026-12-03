@@ -198,6 +198,14 @@ class DfsCliTest {
         }
     }
 
+    @Test
+    void lostAfterMinutes_takesFractions_butNotLessThanAHeartbeatOrAbsurdlyLong() {
+        for (String bad : new String[]{"0.1", "0", "-1", "Infinity", "NaN", "1e300"}) {
+            assertNotEquals(0, Dfs.run("coordinator", "--port", "0", "--data-dir", tempDir.resolve("c").toString(),
+                    "--insecure-no-auth", "--lost-after-minutes", bad), bad);
+        }
+    }
+
     private static String captureStdout(Runnable r) {
         PrintStream original = System.out;
         ByteArrayOutputStream buf = new ByteArrayOutputStream();

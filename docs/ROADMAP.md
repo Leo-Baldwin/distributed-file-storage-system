@@ -105,8 +105,10 @@ This builds on the dissertation's replication: writes go to several copies, hear
 - **Demo:** unplug a host, including the coordinator leader, and watch failover and self-healing keep every file readable.
 - **Built:** the dashboard runs on the machine you look from (`dfs dashboard`), not on a coordinator. It
   reads the cluster over the usual encrypted connections, so no coordinator opens anything new to the
-  network, and it keeps working when the leader it was reading from dies. It is served on 127.0.0.1 only
-  and refuses requests addressed to any other name (DNS rebinding). `scripts/demo.sh` is the demo.
+  network, and it keeps working when the leader it was reading from dies. It is served on 127.0.0.1 only,
+  refuses requests addressed to any other name (DNS rebinding), and needs a random key from the address
+  it prints. While a new leader's nodes reconnect it keeps the previous figures rather than raising
+  false alarms. `scripts/demo.sh` is the demo.
 
 ## Phase 9: Optional extensions
 - **Distributed processing:** hosts report CPU, RAM and GPU, and a small job runner spreads work across them. For AI workloads, integrate existing tools such as llama.cpp RPC or exo.

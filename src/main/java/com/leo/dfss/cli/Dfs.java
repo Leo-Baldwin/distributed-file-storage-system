@@ -164,8 +164,11 @@ public final class Dfs {
 
         @Override
         public Integer call() throws Exception {
-            if (!(lostAfterMinutes >= 0.1)) {
-                throw new IllegalArgumentException("--lost-after-minutes must be at least 0.1");
+            // At least one heartbeat timeout, or a node would go straight from up to lost after any
+            // short blip; at most 30 days, so the figure stays meaningful
+            double min = CoordinatorConfig.DEFAULT_HEARTBEAT_TIMEOUT_MS / 60_000.0;
+            if (!(lostAfterMinutes >= min && lostAfterMinutes <= 30 * 24 * 60)) {
+                throw new IllegalArgumentException("--lost-after-minutes must be between " + min + " and 43200 (30 days)");
             }
             CoordinatorConfig config = new CoordinatorConfig(port, dataDir, replicationFactor,
                     CoordinatorConfig.DEFAULT_HEARTBEAT_TIMEOUT_MS,
@@ -826,15 +829,17 @@ public final class Dfs {
                 defaultValue = "${env:DFS_DASHBOARD_PORT:-9800}")
         int port;
 
-        @Option(names = "--refresh-ms", description = "How often to read the cluster, in ms (default ${DEFAULT-VALUE}).",
-                defaultValue = "2000")
+        @Option(names = "--refresh-ms", description = "How often to read the cluster, in ms "
+                + "(default ${DEFAULT-VALUE}; env DFS_DASHBOARD_REFRESH_MS).",
+                defaultValue = "${env:DFS_DASHBOARD_REFRESH_MS:-2000}")
         long refreshMs;
 
         @Override
         public Integer call() throws Exception {
             if (refreshMs < 250) throw new IllegalArgumentException("--refresh-ms must be at least 250");
             try (com.leo.dfss.dashboard.Dashboard d = com.leo.dfss.dashboard.Dashboard.start(toConfig(), port, refreshMs)) {
-                System.err.println("Dashboard: " + d.url() + "  (only this machine can open it; Ctrl-C to stop)");
+                System.err.println("Dashboard: " + d.url() + "\n  (only this address opens it, and only on this machine; "
+                        + "Ctrl-C to stop)");
                 System.out.println(d.url());
                 Thread.currentThread().join(); // until Ctrl-C
             }

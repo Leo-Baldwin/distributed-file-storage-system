@@ -21,6 +21,7 @@ final class EventLog {
 
     private final Deque<ClusterState.Event> events = new ArrayDeque<>();
     private ClusterState previous;
+    private final java.util.Set<String> everAnswered = new java.util.HashSet<>();
 
     /** Records what changed between the previous reading and this one. */
     synchronized void observe(ClusterState now) {
@@ -30,6 +31,9 @@ final class EventLog {
         if (before == null) {
             add(t, "info", "Watching " + now.coordinators().size() + " coordinator(s)");
             if (now.leader() != null) add(t, "info", now.leader() + " is the leader");
+            for (ClusterState.Coordinator c : now.coordinators()) {
+                if (!"unreachable".equals(c.role()) && !"unknown".equals(c.role())) everAnswered.add(c.address());
+            }
             return;
         }
 
@@ -45,14 +49,23 @@ final class EventLog {
         for (ClusterState.Coordinator c : before.coordinators()) wasRole.put(c.address(), c.role());
         for (ClusterState.Coordinator c : now.coordinators()) {
             String was = wasRole.get(c.address());
-            if (was == null || was.equals(c.role())) continue;
-            if ("unreachable".equals(c.role())) add(t, "bad", "Coordinator " + c.address() + " stopped answering");
-            else if ("unreachable".equals(was)) add(t, "good", "Coordinator " + c.address() + " is answering again");
+            boolean answers = !"unreachable".equals(c.role()) && !"unknown".equals(c.role());
+            if (was != null && !was.equals(c.role())) {
+                if (!answers && "unreachable".equals(c.role()) && everAnswered.contains(c.address())) {
+                    add(t, "bad", "Coordinator " + c.address() + " stopped answering");
+                } else if (answers && "unreachable".equals(was)) {
+                    add(t, "good", "Coordinator " + c.address() + (everAnswered.contains(c.address())
+                            ? " is answering again" : " is up"));
+                }
+            }
+            if (answers) everAnswered.add(c.address());
         }
 
-        // Node and health changes only between two fresh sets of figures
+        // Node and health changes only between two fresh sets of figures from the same leader
+        // (a new leader starts its counts afresh, and its first figures are already settled)
         StatusResponse a = before.status(), b = now.status();
-        if (a == null || b == null || now.statusEpochMs() == before.statusEpochMs()) return;
+        if (a == null || b == null || now.statusEpochMs() == before.statusEpochMs()
+                || !Objects.equals(before.statusFrom(), now.statusFrom()) || a.settling() || b.settling()) return;
         Map<String, StatusResponse.NodeStatus> wasNode = new HashMap<>();
         for (StatusResponse.NodeStatus n : a.nodes()) wasNode.put(n.nodeId(), n);
         for (StatusResponse.NodeStatus n : b.nodes()) {

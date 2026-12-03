@@ -39,9 +39,16 @@ class DashboardTest {
         if (cluster != null) cluster.close();
     }
 
+    private String base() {
+        return "http://127.0.0.1:" + dashboard.port() + "/";
+    }
+
+    private HttpRequest.Builder get(String path) {
+        return HttpRequest.newBuilder(URI.create(base() + path)).header("Cookie", dashboard.cookie());
+    }
+
     private JsonObject state() throws Exception {
-        HttpResponse<String> r = http.send(HttpRequest.newBuilder(URI.create(dashboard.url() + "api/state")).build(),
-                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> r = http.send(get("api/state").build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, r.statusCode());
         return JsonParser.parseString(r.body()).getAsJsonObject();
     }
@@ -57,6 +64,11 @@ class DashboardTest {
             }
         }, () -> what + "; last reading: " + last[0]);
         return last[0];
+    }
+
+    /** Empty fields are left out of the JSON altogether. */
+    private static boolean absent(JsonObject o, String field) {
+        return !o.has(field) || o.get(field).isJsonNull();
     }
 
     private static boolean hasEvent(JsonObject s, String text) {
@@ -77,7 +89,7 @@ class DashboardTest {
         String oldAddress = cluster.coordinatorAddresses.get(cluster.indexOf(old)).toString();
 
         dashboard = Dashboard.start(cluster.client(), 0, 250);
-        JsonObject s = awaitState(x -> !x.get("leader").isJsonNull() && !x.get("status").isJsonNull()
+        JsonObject s = awaitState(x -> !absent(x, "leader") && !absent(x, "status")
                 && x.getAsJsonObject("status").get("chunks").getAsInt() > 0, "a full reading");
         assertEquals(oldAddress, s.get("leader").getAsString());
         JsonArray coordinators = s.getAsJsonArray("coordinators");
@@ -96,9 +108,17 @@ class DashboardTest {
         assertEquals(0, s.getAsJsonObject("snapshots").get("count").getAsInt());
 
         cluster.stopMember(cluster.indexOf(old));
-        s = awaitState(x -> !x.get("leader").isJsonNull() && !x.get("leader").getAsString().equals(oldAddress)
-                && hasEvent(x, "stopped answering"), "the new leader shown");
+        s = awaitState(x -> !absent(x, "leader") && !x.get("leader").getAsString().equals(oldAddress)
+                && hasEvent(x, "stopped answering") && absent(x, "problem"), "the new leader shown, settled");
         assertTrue(hasEvent(s, "is now the leader"), s.toString());
+        // While the new leader's nodes reconnected, nothing was really down or missing: no false alarms
+        assertFalse(hasEvent(s, "is down"), s.toString());
+        assertFalse(hasEvent(s, "no reachable copy"), s.toString());
+        assertFalse(hasEvent(s, "is answering again"), "coordinators that were just starting are 'up', not 'again'");
+        for (JsonElement n : s.getAsJsonObject("status").getAsJsonArray("nodes")) {
+            assertEquals("UP", n.getAsJsonObject().get("state").getAsString());
+        }
+        assertEquals(0, s.getAsJsonObject("status").get("unavailable").getAsInt());
         for (JsonElement c : s.getAsJsonArray("coordinators")) {
             if (c.getAsJsonObject().get("address").getAsString().equals(oldAddress)) {
                 assertEquals("unreachable", c.getAsJsonObject().get("role").getAsString());
@@ -110,7 +130,7 @@ class DashboardTest {
     void aNodeGoingDown_isShownAndLogged() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 3);
         dashboard = Dashboard.start(cluster.client(), 0, 250);
-        awaitState(x -> !x.get("status").isJsonNull() && x.getAsJsonObject("status").getAsJsonArray("nodes").size() == 3,
+        awaitState(x -> !absent(x, "status") && x.getAsJsonObject("status").getAsJsonArray("nodes").size() == 3,
                 "three nodes");
         cluster.nodes.get(0).shutdown();
         JsonObject s = awaitState(x -> hasEvent(x, "is down") || hasEvent(x, "considered lost"), "the node reported down");
@@ -122,36 +142,75 @@ class DashboardTest {
     }
 
     @Test
-    void servesThePage_onlyToThisMachineByItsOwnName_andIsReadOnly() throws Exception {
+    void aHungCoordinator_doesntHoldUpTheReadings() throws Exception {
+        cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
+        // Accepts connections (the kernel does that) but never says a word, like a frozen machine
+        try (com.leo.dfss.transport.VerifiedListener hung = com.leo.dfss.transport.VerifiedListener.open(0)) {
+            var coordinators = java.util.List.of(new com.leo.dfss.config.HostPort("127.0.0.1", cluster.coordinator.getPort()),
+                    new com.leo.dfss.config.HostPort("127.0.0.1", hung.socket().getLocalPort()));
+            dashboard = Dashboard.start(cluster.client().withCoordinators(coordinators), 0, 250);
+            JsonObject first = awaitState(x -> !absent(x, "leader")
+                    && x.getAsJsonArray("coordinators").get(1).getAsJsonObject().get("role").getAsString().equals("unreachable"),
+                    "a reading with the hung coordinator");
+            long t1 = first.get("updatedEpochMs").getAsLong();
+            JsonObject next = awaitState(x -> x.get("updatedEpochMs").getAsLong() > t1, "the next reading");
+            long gap = next.get("updatedEpochMs").getAsLong() - t1;
+            assertTrue(gap < 6_000, "readings " + gap + " ms apart: the hung coordinator held them up");
+            assertFalse(absent(next, "leader"));
+        }
+    }
+
+    @Test
+    void servesThePage_onlyWithThisRunsKey_onlyToThisMachineByItsOwnName_andIsReadOnly() throws Exception {
         cluster = TestCluster.start(tempDir.resolve("cluster"), 1);
         dashboard = Dashboard.start(cluster.client(), 0, 1_000);
 
-        HttpResponse<String> page = http.send(HttpRequest.newBuilder(URI.create(dashboard.url())).build(),
-                HttpResponse.BodyHandlers.ofString());
+        // Without the key: refused, even from this machine
+        assertEquals(401, http.send(HttpRequest.newBuilder(URI.create(base() + "api/state")).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode());
+        assertEquals(401, http.send(HttpRequest.newBuilder(URI.create(base() + "?key=" + "0".repeat(32))).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode());
+        assertEquals(401, http.send(HttpRequest.newBuilder(URI.create(base() + "api/state"))
+                .header("Cookie", "dfs_dashboard_" + dashboard.port() + "=" + "0".repeat(32)).build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode());
+        // The printed address sets the cookie and drops the key from the address bar
+        HttpResponse<Void> first = http.send(HttpRequest.newBuilder(URI.create(dashboard.url())).build(),
+                HttpResponse.BodyHandlers.discarding());
+        assertEquals(303, first.statusCode());
+        String setCookie = first.headers().firstValue("Set-Cookie").orElse("");
+        assertTrue(setCookie.startsWith(dashboard.cookie() + ";") && setCookie.contains("HttpOnly")
+                && setCookie.contains("SameSite=Strict"), setCookie);
+        assertEquals("/", first.headers().firstValue("Location").orElse(""));
+
+        HttpResponse<String> page = http.send(get("").build(), HttpResponse.BodyHandlers.ofString());
         assertEquals(200, page.statusCode());
         assertTrue(page.body().contains("dfs cluster"));
         assertTrue(page.headers().firstValue("Content-Security-Policy").orElse("").contains("default-src 'self'"));
         for (String f : new String[]{"app.js", "style.css"}) {
-            assertEquals(200, http.send(HttpRequest.newBuilder(URI.create(dashboard.url() + f)).build(),
-                    HttpResponse.BodyHandlers.discarding()).statusCode());
+            assertEquals(200, http.send(get(f).build(), HttpResponse.BodyHandlers.discarding()).statusCode());
         }
-        assertEquals(404, http.send(HttpRequest.newBuilder(URI.create(dashboard.url() + "../pom.xml")).build(),
+        assertEquals(404, http.send(get("secret.txt").build(), HttpResponse.BodyHandlers.discarding()).statusCode());
+        assertEquals(405, http.send(get("api/state").POST(HttpRequest.BodyPublishers.ofString("x")).build(),
                 HttpResponse.BodyHandlers.discarding()).statusCode());
-        assertEquals(405, http.send(HttpRequest.newBuilder(URI.create(dashboard.url() + "api/state"))
-                .POST(HttpRequest.BodyPublishers.ofString("x")).build(), HttpResponse.BodyHandlers.discarding()).statusCode());
+        HttpResponse<String> head = http.send(get("api/state").method("HEAD", HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, head.statusCode());
+        assertEquals("", head.body());
 
         // A browser sent here by a rebound name (evil.example -> 127.0.0.1) says so in its Host header
-        assertTrue(rawRequest("evil.example:" + dashboard.port()).startsWith("HTTP/1.1 403"));
-        assertTrue(rawRequest("localhost:" + dashboard.port()).startsWith("HTTP/1.1 200"));
+        assertTrue(rawRequest("HTTP/1.1", "Host: evil.example:" + dashboard.port()).startsWith("HTTP/1.1 403"));
+        assertTrue(rawRequest("HTTP/1.0", null).startsWith("HTTP/1.1 403"), "no Host header at all");
+        assertTrue(rawRequest("HTTP/1.1", "Host: LOCALHOST:" + dashboard.port()).startsWith("HTTP/1.1 200"));
+        assertTrue(rawRequest("HTTP/1.1", "Host: [::1]:" + dashboard.port()).startsWith("HTTP/1.1 200"));
 
         // Not reachable from other machines: it listens on the loopback address only, not on all addresses
         assertTrue(dashboard.listeningOn().getAddress().isLoopbackAddress(), dashboard.listeningOn().toString());
     }
 
-    private String rawRequest(String host) throws IOException {
+    private String rawRequest(String version, String hostHeader) throws IOException {
         try (Socket s = new Socket("127.0.0.1", dashboard.port())) {
-            s.getOutputStream().write(("GET /api/state HTTP/1.1\r\nHost: " + host + "\r\nConnection: close\r\n\r\n")
-                    .getBytes(StandardCharsets.US_ASCII));
+            s.getOutputStream().write(("GET /api/state " + version + "\r\n" + (hostHeader == null ? "" : hostHeader + "\r\n")
+                    + "Cookie: " + dashboard.cookie() + "\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.US_ASCII));
             return new String(s.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
         }
     }
